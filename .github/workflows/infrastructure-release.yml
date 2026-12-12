@@ -143,10 +143,12 @@ jobs:
           run = api('actions/runs/' + str(p['run']))
           need(run['id'] == p['run'] and run['run_attempt'] == p['attempt'] and run['repository']['id'] == REPO_ID and run['head_repository']['id'] == REPO_ID and run['head_sha'] == p['source'] and run['event'] == 'pull_request' and run['workflow_id'] == WORKFLOW_ID and run['path'] == WORKFLOW_PATH and run['status'] == 'completed' and run['conclusion'] == 'success', 'Exact native CI not successful')
           prs = run['pull_requests']
-          need(len(prs) == 1 and prs[0]['head']['sha'] == p['source'] and prs[0]['base']['ref'] == 'main' and prs[0]['base']['repo']['id'] == REPO_ID, 'Unexpected CI PR identity')
-          base = prs[0]['base']['sha']
+          need(len(prs) == 1 and pos(prs[0]['number']) and prs[0]['head']['repo']['id'] == REPO_ID and prs[0]['base']['ref'] == 'main' and prs[0]['base']['repo']['id'] == REPO_ID, 'Unexpected CI PR identity')
+          pr_number = prs[0]['number']
           merge = commit(p['merge'])
-          need([x['sha'] for x in merge['parents']] == [base,p['source']] and merge['tree']['sha'] == p['tree'], 'Wrong tested merge identity')
+          parents = [x['sha'] for x in merge['parents']]
+          need(len(parents) == 2 and oid(parents[0]) and parents[1] == p['source'] and merge['tree']['sha'] == p['tree'], 'Wrong tested merge identity')
+          base = parents[0]
           root_tree = tree(p['tree'])
           baseline = tree(commit(R6)['tree']['sha'])
           need(entry(root_tree,'.github','tree') == entry(baseline,'.github','tree'), 'CI workflow boundary changed: separate review required')
@@ -155,7 +157,7 @@ jobs:
           j = jobs['jobs'][0]
           need(j['id'] == p['job'] and j['name'] == JOB_NAME and j['status'] == 'completed' and j['conclusion'] == 'success' and re.fullmatch(RUNNER_PATTERN,j.get('runner_name') or '') is not None, 'Wrong native CI runner or result')
           logs = api('actions/jobs/' + str(p['job']) + '/logs', raw=True).decode('utf-8',errors='replace')
-          need('origin +' + p['merge'] + ':refs/remotes/pull/' in logs and 'HEAD is now at ' + p['merge'][:7] + ' Merge ' + p['source'] + ' into ' + base in logs and 'CI primary audit: all 340 reviewed cases passed' in logs and re.search(r'\b[1-9][0-9]{3,} passed, [0-9]+ skipped',logs), 'Missing exact full native CI checkout/test evidence')
+          need('origin +' + p['merge'] + ':refs/remotes/pull/' + str(pr_number) + '/merge' in logs and 'HEAD is now at ' + p['merge'][:7] + ' Merge ' + p['source'] + ' into ' + base in logs and 'CI primary audit: all 340 reviewed cases passed' in logs and re.search(r'\b[1-9][0-9]{3,} passed, [0-9]+ skipped',logs), 'Missing exact full native CI checkout/test evidence')
           need(api('actions/runs/' + str(p['run'])) == run, 'CI evidence changed during verification')
           print('PASS native CI')
 
