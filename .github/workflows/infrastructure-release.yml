@@ -1,0 +1,291 @@
+name: Administrative release
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: infrastructure-admin-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003'
+    environment: administrative-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Exakten CI-Stand prüfen, signieren und atomar veröffentlichen
+        shell: bash
+        env:
+          PROPOSAL: ${{ secrets.RELEASE_PROPOSAL }}
+          RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
+          ADMIN_SIGNING_KEY: ${{ secrets.ADMIN_SIGNING_KEY }}
+          ADMIN_SIGNING_PASSPHRASE: ${{ secrets.ADMIN_SIGNING_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, hashlib, io, json, os, re, subprocess, tarfile, tempfile, time, urllib.error, urllib.request, zipfile
+          from pathlib import Path, PurePosixPath
+
+          # Private deployment configuration; never print its contents.
+          try:
+              cfg = json.loads(os.environ['RELEASE_CONFIG'])
+              SRC = cfg['source_repository']
+              META = cfg['metadata_repository']
+              REPO_ID = cfg['source_repository_id']
+              R6 = cfg['baseline_revision']
+              INITIAL_BLOB = cfg['initial_blob']
+              INITIAL_HASH = cfg['initial_hash']
+              INITIAL_SLOT = cfg['initial_slot']
+              ADMIN_PUBLIC = cfg['admin_public']
+              HOSTS = cfg['hosts']
+              WORKFLOW_ID = cfg['workflow_id']
+              WORKFLOW_PATH = cfg['workflow_path']
+              JOB_NAME = cfg['job_name']
+              RUNNER_PATTERN = cfg['runner_pattern']
+              MAILBOX_PREFIX = cfg['mailbox_prefix']
+              UPDATE_NAMESPACE = cfg['update_namespace']
+              RESULT_NAMESPACE = cfg['result_namespace']
+          except (ValueError, KeyError, TypeError):
+              raise SystemExit('Missing or invalid private release configuration') from None
+          def mask(value):
+              value = str(value).replace('%','%25').replace('\r','%0D').replace('\n','%0A')
+              print('::add-mask::' + value, flush=True)
+          for value in (SRC,META,REPO_ID,R6,INITIAL_BLOB,INITIAL_HASH,INITIAL_SLOT,ADMIN_PUBLIC,WORKFLOW_ID,WORKFLOW_PATH,JOB_NAME,RUNNER_PATTERN,MAILBOX_PREFIX,UPDATE_NAMESPACE,RESULT_NAMESPACE):
+              mask(value)
+          for host,(suffix,public) in HOSTS.items():
+              mask(host)
+              mask(public)
+          def need(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+          def canonical(v):
+              return (json.dumps(v, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False) + '\n').encode('ascii')
+          def digest(raw):
+              return hashlib.sha256(raw).hexdigest()
+          def oid(s):
+              return isinstance(s, str) and re.fullmatch('[0-9a-f]{40}', s) is not None
+          def hexdigest(s):
+              return isinstance(s, str) and re.fullmatch('[0-9a-f]{64}', s) is not None
+          def pos(n):
+              return type(n) is int and 0 < n < 2**53
+          need(all(isinstance(x,str) and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',x) for x in (SRC,META)), 'Invalid repository configuration')
+          need(pos(REPO_ID) and pos(WORKFLOW_ID) and oid(R6) and oid(INITIAL_BLOB) and hexdigest(INITIAL_HASH) and hexdigest(INITIAL_SLOT), 'Invalid release anchors')
+          need(len(HOSTS)==2 and len({v[0] for v in HOSTS.values()})==2, 'Invalid host configuration')
+          need(all(re.fullmatch(r'[A-Za-z0-9_-]+',v) for v in (MAILBOX_PREFIX,UPDATE_NAMESPACE,RESULT_NAMESPACE)), 'Invalid protocol configuration')
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def api(path, *, raw=False):
+              req = urllib.request.Request('https://api.github.com/repos/' + SRC + '/' + path, headers={
+                  'Authorization': 'Bearer ' + os.environ['SOURCE_READ_TOKEN'],
+                  'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'administrative-release',
+              })
+              try:
+                  with opener.open(req, timeout=40) as res:
+                      body = res.read(12_000_001)
+              except urllib.error.HTTPError as e:
+                  # Only job logs may redirect. Never forward the source token.
+                  loc = e.headers.get('Location', '')
+                  need(raw and e.code in (301,302,303,307,308) and loc.startswith('https://'), 'Source API request refused')
+                  with urllib.request.urlopen(loc, timeout=40) as res:
+                      body = res.read(12_000_001)
+              need(len(body) <= 12_000_000, 'Source response too large')
+              return body if raw else json.loads(body)
+          def blob(sha):
+              need(oid(sha), 'Invalid blob identity')
+              x = api('git/blobs/' + sha)
+              data = base64.b64decode(x['content'])
+              need(x['sha'] == sha and len(data) == x['size'] <= 4_000_000, 'Blob size or identity mismatch')
+              need(hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest() == sha, 'Git blob hash mismatch')
+              return data
+          def tree(sha, recursive=False):
+              need(oid(sha), 'Invalid tree identity')
+              x = api('git/trees/' + sha + ('?recursive=1' if recursive else ''))
+              need(x['sha'] == sha and x['truncated'] is False, 'Incomplete source tree')
+              return x['tree']
+          def entry(entries, name, kind):
+              matches = [x for x in entries if x['path'] == name and x['type'] == kind]
+              need(len(matches) == 1, 'Expected source entry missing')
+              return matches[0]['sha']
+          def commit(sha):
+              need(oid(sha), 'Invalid commit identity')
+              x = api('git/commits/' + sha)
+              need(x['sha'] == sha, 'Commit mismatch')
+              return x
+          def valid_name(name):
+              p = PurePosixPath(name)
+              return (re.fullmatch(r'[A-Za-z0-9_./-]{1,180}', name) is not None and not p.is_absolute()
+                  and str(p) == name and not any(x in ('.','..','__pycache__') for x in p.parts)
+                  and len(p.parts) >= 2 and p.parts[0] == 'infrastructure'
+                  and (p.suffix in ('.py','.yml','.md') or (p.parts[:2] == ('infrastructure','systemd') and p.suffix in ('.service','.timer'))))
+          def verify_sig(path, raw, sig, public, namespace):
+              allowed = path / 'verify.allowed'
+              signature = path / 'verify.sig'
+              allowed.write_text('verification ' + public + '\n', encoding='ascii')
+              signature.write_bytes(sig)
+              return subprocess.run(['ssh-keygen','-Y','verify','-f',str(allowed),'-I','verification','-n',namespace,'-s',str(signature)], input=raw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
+
+          for secret in ('SOURCE_READ_TOKEN','METADATA_WRITE_TOKEN','ADMIN_SIGNING_KEY'):
+              need(bool(os.environ.get(secret)), 'Missing required repository secret: ' + secret)
+          ref = os.environ['PROPOSAL']
+          need(oid(ref), 'Use the full immutable proposal commit SHA')
+          mask(ref)
+          proposal_obj = api('contents/operator/admin-proposal.json?ref=' + ref)
+          p = json.loads(blob(proposal_obj['sha']))
+          need(set(p) == {'version','source','merge','tree','run','job','attempt','previous','bundle','sequence'} and p['version'] == 1, 'Invalid proposal schema')
+          need(all(oid(p[k]) for k in ('source','merge','tree')) and all(hexdigest(p[k]) for k in ('previous','bundle')) and all(pos(p[k]) for k in ('run','job','attempt','sequence')), 'Invalid proposal identity')
+          need(p['previous'] != p['bundle'], 'No-op update')
+          for value in (p['source'],p['merge'],p['tree'],p['run'],p['job'],p['previous'],p['bundle']):
+              mask(value)
+          run = api('actions/runs/' + str(p['run']))
+          need(run['id'] == p['run'] and run['run_attempt'] == p['attempt'] and run['repository']['id'] == REPO_ID and run['head_repository']['id'] == REPO_ID and run['head_sha'] == p['source'] and run['event'] == 'pull_request' and run['workflow_id'] == WORKFLOW_ID and run['path'] == WORKFLOW_PATH and run['status'] == 'completed' and run['conclusion'] == 'success', 'Exact native CI not successful')
+          prs = run['pull_requests']
+          need(len(prs) == 1 and prs[0]['head']['sha'] == p['source'] and prs[0]['base']['ref'] == 'main' and prs[0]['base']['repo']['id'] == REPO_ID, 'Unexpected CI PR identity')
+          base = prs[0]['base']['sha']
+          merge = commit(p['merge'])
+          need([x['sha'] for x in merge['parents']] == [base,p['source']] and merge['tree']['sha'] == p['tree'], 'Wrong tested merge identity')
+          root_tree = tree(p['tree'])
+          baseline = tree(commit(R6)['tree']['sha'])
+          need(entry(root_tree,'.github','tree') == entry(baseline,'.github','tree'), 'CI workflow boundary changed: separate review required')
+          jobs = api('actions/runs/' + str(p['run']) + '/attempts/' + str(p['attempt']) + '/jobs?per_page=100')
+          need(jobs['total_count'] == len(jobs['jobs']) == 1, 'Unexpected native CI job set')
+          j = jobs['jobs'][0]
+          need(j['id'] == p['job'] and j['name'] == JOB_NAME and j['status'] == 'completed' and j['conclusion'] == 'success' and re.fullmatch(RUNNER_PATTERN,j.get('runner_name') or '') is not None, 'Wrong native CI runner or result')
+          logs = api('actions/jobs/' + str(p['job']) + '/logs', raw=True).decode('utf-8',errors='replace')
+          need('origin +' + p['merge'] + ':refs/remotes/pull/' in logs and 'HEAD is now at ' + p['merge'][:7] + ' Merge ' + p['source'] + ' into ' + base in logs and 'CI primary audit: all 340 reviewed cases passed' in logs and re.search(r'\b[1-9][0-9]{3,} passed, [0-9]+ skipped',logs), 'Missing exact full native CI checkout/test evidence')
+          need(api('actions/runs/' + str(p['run'])) == run, 'CI evidence changed during verification')
+          print('PASS native CI')
+
+          original = blob(INITIAL_BLOB)
+          need(digest(original) == INITIAL_HASH, 'Initial package pin differs')
+          files = {}
+          with tarfile.open(fileobj=io.BytesIO(original), mode='r:xz') as tar:
+              for member in tar.getmembers():
+                  name = member.name.removeprefix('./')
+                  if name.startswith('bundle/') and member.isfile():
+                      n = name[len('bundle/'):]
+                      need(n not in files and member.size <= 4_000_000, 'Unsafe initial package')
+                      files[n] = tar.extractfile(member).read()
+          initial_manifest = files.pop('manifest.json')
+          need(digest(initial_manifest) == INITIAL_SLOT and json.loads(initial_manifest) == {n:digest(raw) for n,raw in files.items()}, 'Initial bundle verification failed')
+          files = {n:raw for n,raw in files.items() if not n.startswith('infrastructure/')}
+          infra = tree(entry(root_tree,'infrastructure','tree'),recursive=True)
+          for item in infra:
+              if item['type'] == 'tree':
+                  continue
+              n = 'infrastructure/' + item['path']
+              need(item['type'] == 'blob' and item['mode'] in ('100644','100755') and valid_name(n) and n not in files, 'Unsafe candidate member')
+              files[n] = blob(item['sha'])
+          files.setdefault('infrastructure/__init__.py',b'')
+          need(len(files) < 400 and sum(map(len,files.values())) <= 16_000_000 and {'infrastructure/runtime.py','infrastructure/release_contract.py','scripts/__init__.py','release_auth.py','release_contract.py'} <= set(files), 'Incomplete or oversized bundle')
+          for n,raw in files.items():
+              if n.endswith('.py'):
+                  compile(raw,n,'exec',dont_inherit=True)  # syntax only, never execute candidate code here
+          manifest = canonical({n:digest(raw) for n,raw in files.items()})
+          need(digest(manifest) == p['bundle'], 'Reviewed bundle digest mismatch')
+          stream = io.BytesIO()
+          with zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+              for n,raw in sorted({**files,'manifest.json':manifest}.items()):
+                  info = zipfile.ZipInfo(n,date_time=(2026,12,12,0,0,0))
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.external_attr = 0o100644 << 16
+                  z.writestr(info,raw,compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
+          archive = stream.getvalue()
+          need(len(archive) <= 2_000_000,'Archive too large')
+          print('PASS reviewed bundle')
+
+          os.umask(0o077)
+          with tempfile.TemporaryDirectory(prefix='admin-release-') as tmp:
+              tmp = Path(tmp)
+              bare = tmp / 'metadata.git'
+              auth = base64.b64encode(('x-access-token:' + os.environ['METADATA_WRITE_TOKEN']).encode()).decode()
+              print('::add-mask::' + auth,flush=True)
+              git_env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0='Authorization: Basic ' + auth, GIT_AUTHOR_NAME='ME Infra Admin', GIT_AUTHOR_EMAIL='infra-admin@users.noreply.github.com', GIT_COMMITTER_NAME='ME Infra Admin', GIT_COMMITTER_EMAIL='infra-admin@users.noreply.github.com')
+              # No signing key, passphrase or source token in Git's environment.
+              for k in ('ADMIN_SIGNING_KEY','ADMIN_SIGNING_PASSPHRASE','SOURCE_READ_TOKEN','METADATA_WRITE_TOKEN','RELEASE_CONFIG','PROPOSAL'):
+                  git_env.pop(k,None)
+              subprocess.run(['git','init','--bare','--template=',str(bare)],env=git_env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              def git(*args,data=None):
+                  q = subprocess.run(['git','--git-dir='+str(bare),*args],input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=git_env,timeout=60)
+                  need(q.returncode == 0,'Metadata Git operation failed: '+args[0])
+                  return q.stdout
+              git('remote','add','origin','https://github.com/'+META+'.git')
+              names = [f'{MAILBOX_PREFIX}{kind}-{suffix}' for suffix,_ in HOSTS.values() for kind in ('update','result')]
+              def fetch():
+                  git('fetch','--no-tags','--no-recurse-submodules','origin',*[f'refs/heads/{n}:refs/remotes/origin/{n}' for n in names])
+              def local(n):
+                  return 'refs/remotes/origin/'+n
+              def tip(n):
+                  return git('rev-parse','--verify',local(n)).decode().strip()
+              def read_tree(n,expected,empty=False):
+                  raw = git('ls-tree','-z',local(n))
+                  if not raw and empty:
+                      return {}
+                  entries = {}
+                  for line in raw.rstrip(b'\0').split(b'\0'):
+                      meta,name = line.decode('ascii').split('\t')
+                      mode,typ,sha = meta.split(' ')
+                      need(mode=='100644' and typ=='blob' and oid(sha) and name not in entries,'Unsafe metadata tree')
+                      size = int(git('cat-file','-s',sha))
+                      need(0<size<=(2_000_000 if name=='bundle.zip' else 8192),'Oversized metadata blob')
+                      entries[name] = git('cat-file','blob',sha)
+                  need(set(entries)==set(expected),'Unexpected metadata files')
+                  return entries
+              fetch()
+              key = tmp/'admin-key'
+              key.write_text(os.environ['ADMIN_SIGNING_KEY'].rstrip('\r\n')+'\n',encoding='ascii')
+              key.chmod(0o600)
+              askpass = tmp/'askpass'
+              askpass.write_text('#!/bin/sh\nprintf "%s\\n" "$ADMIN_SIGNING_PASSPHRASE"\n',encoding='ascii')
+              askpass.chmod(0o700)
+              sign_env = {'PATH':'/usr/bin:/bin','HOME':str(tmp),'SSH_ASKPASS':str(askpass),'SSH_ASKPASS_REQUIRE':'force','DISPLAY':':0','ADMIN_SIGNING_PASSPHRASE':os.environ.get('ADMIN_SIGNING_PASSPHRASE','')}
+              now=int(time.time())
+              pushes=[]
+              for host,(suffix,public) in HOSTS.items():
+                  result_name=f'{MAILBOX_PREFIX}result-{suffix}'
+                  update_name=f'{MAILBOX_PREFIX}update-{suffix}'
+                  result=read_tree(result_name,('result.json','result.sig'))
+                  raw=result['result.json']
+                  need(verify_sig(tmp,raw,result['result.sig'],public,RESULT_NAMESPACE),'Host selection signature refused')
+                  state=json.loads(raw)
+                  need(raw==canonical(state) and set(state)=={'version','host','status','sequence','bundle','previous'} and state['version']==1 and state['host']==host and state['status']=='selected','Wrong signed host state')
+                  if state['sequence']==p['sequence'] and state['bundle']==p['bundle'] and state['previous']==p['previous']:
+                      print('A target already selected this release')
+                      continue
+                  need(state['sequence']==p['sequence']-1 and state['bundle']==p['previous'],'Signed predecessor differs')
+                  old=read_tree(update_name,('manifest.json','manifest.sig','bundle.zip'),empty=True)
+                  if old:
+                      old_raw=old['manifest.json']
+                      need(verify_sig(tmp,old_raw,old['manifest.sig'],ADMIN_PUBLIC,UPDATE_NAMESPACE),'Prior admin update signature refused')
+                      old_m=json.loads(old_raw)
+                      need(old_raw==canonical(old_m) and old_m['host']==host and old_m['repository_id']==REPO_ID and digest(old['bundle.zip'])==old_m['archive_sha256'],'Prior update mismatch')
+                      if old_m['sequence']==p['sequence']:
+                          need(old_m['bundle_sha256']==p['bundle'] and old_m['previous']==p['previous'],'A different update is outstanding')
+                          if now < old_m['expires_at']:
+                              print('A target already received this release')
+                              continue
+                      else:
+                          need(old_m['sequence']==state['sequence'] and old_m['bundle_sha256']==state['bundle'],'Unresolved previous update')
+                  else:
+                      need(state['sequence']==0,'Missing previous update history')
+                  claim=canonical(dict(version=1,repository_id=REPO_ID,host=host,sequence=p['sequence'],previous=p['previous'],bundle_sha256=p['bundle'],archive_sha256=digest(archive),issued_at=now,expires_at=now+86400))
+                  s=subprocess.run(['ssh-keygen','-Y','sign','-f',str(key),'-n',UPDATE_NAMESPACE,'-'],input=claim,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=sign_env,timeout=30)
+                  need(s.returncode==0 and verify_sig(tmp,claim,s.stdout,ADMIN_PUBLIC,UPDATE_NAMESPACE),'Admin signing failed or wrong signing key')
+                  entries=[]
+                  for name,data in sorted({'manifest.json':claim,'manifest.sig':s.stdout,'bundle.zip':archive}.items()):
+                      sha=git('hash-object','-w','--stdin',data=data).decode().strip()
+                      entries.append(f'100644 blob {sha}\t{name}\0'.encode('ascii'))
+                  tr=git('mktree','-z',data=b''.join(entries)).decode().strip()
+                  target=git('commit-tree',tr,'-p',tip(update_name),'-m','ME infrastructure admin update '+str(p['sequence'])).decode().strip()
+                  pushes.append((update_name,target))
+              if pushes:
+                  git('push','--atomic','origin',*[sha+':refs/heads/'+name for name,sha in pushes])
+                  fetch()
+                  need(all(tip(name)==sha for name,sha in pushes),'Publication readback mismatch')
+              print('PASS signed update published or already selected; host application is asynchronous via existing timers')
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+                  f.write('## Administrative release\n\nPublication: PASS. Host selection must be checked separately.\n')
+          PY
