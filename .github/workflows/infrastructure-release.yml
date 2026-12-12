@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import base64, hashlib, io, json, os, re, subprocess, tarfile, tempfile, time, urllib.error, urllib.request, zipfile
+          import ast, base64, hashlib, io, json, os, re, subprocess, tarfile, tempfile, time, urllib.error, urllib.request, zipfile
           from pathlib import Path, PurePosixPath
 
           # Private deployment configuration; never print its contents.
@@ -135,7 +135,11 @@ jobs:
           mask(ref)
           proposal_obj = api('contents/operator/admin-proposal.json?ref=' + ref)
           p = json.loads(blob(proposal_obj['sha']))
-          need(set(p) == {'version','source','merge','tree','run','job','attempt','previous','bundle','sequence'} and p['version'] == 1, 'Invalid proposal schema')
+          common = {'version','source','merge','tree','run','job','attempt','previous','bundle','sequence'}
+          need(isinstance(p,dict) and type(p.get('version')) is int and p['version'] in (1,2), 'Invalid proposal version')
+          maintenance = p['version'] == 2
+          need(set(p) == (common | {'maintenance_expires_at'} if maintenance else common), 'Invalid proposal schema')
+          need(not maintenance or pos(p['maintenance_expires_at']), 'Invalid maintenance authorization')
           need(all(oid(p[k]) for k in ('source','merge','tree')) and all(hexdigest(p[k]) for k in ('previous','bundle')) and all(pos(p[k]) for k in ('run','job','attempt','sequence')), 'Invalid proposal identity')
           need(p['previous'] != p['bundle'], 'No-op update')
           for value in (p['source'],p['merge'],p['tree'],p['run'],p['job'],p['previous'],p['bundle']):
@@ -173,6 +177,25 @@ jobs:
                       files[n] = tar.extractfile(member).read()
           initial_manifest = files.pop('manifest.json')
           need(digest(initial_manifest) == INITIAL_SLOT and json.loads(initial_manifest) == {n:digest(raw) for n,raw in files.items()}, 'Initial bundle verification failed')
+          if maintenance:
+              # Read the guard list as data from the hash-pinned original
+              # verifier, never execute a candidate module.
+              frozen = ast.parse(files['scripts/ci_reuse.py'])
+              defs = [n for n in frozen.body if isinstance(n,ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='GUARDS']
+              need(len(defs)==1,'Missing enrolled guard definition')
+              guards = ast.literal_eval(defs[0].value)
+              need(isinstance(guards,tuple) and guards and all(isinstance(g,str) and g for g in guards),'Invalid enrolled guard definition')
+              def guard_map(sha):
+                  selected = {}
+                  for x in tree(sha,recursive=True):
+                      n = x['path']
+                      if any(n==g or n.startswith(g+'/') for g in guards):
+                          need(n not in selected and oid(x['sha']),'Ambiguous enrolled guard')
+                          selected[n]=(x['mode'],x['type'],x['sha'])
+                  need(WORKFLOW_PATH in selected and 'scripts/ci_reuse.py' in selected,'Missing enrolled guards')
+                  return selected
+              enrolled = guard_map(commit(R6)['tree']['sha'])
+              need(all(guard_map(t)==enrolled for t in (commit(base)['tree']['sha'],commit(p['source'])['tree']['sha'],p['tree'])), 'Protected maintenance changes enrolled guards')
           files = {n:raw for n,raw in files.items() if not n.startswith('infrastructure/')}
           infra = tree(entry(root_tree,'infrastructure','tree'),recursive=True)
           for item in infra:
@@ -181,6 +204,11 @@ jobs:
               n = 'infrastructure/' + item['path']
               need(item['type'] == 'blob' and item['mode'] in ('100644','100755') and valid_name(n) and n not in files, 'Unsafe candidate member')
               files[n] = blob(item['sha'])
+          plan_name = 'infrastructure/protected-maintenance.md'
+          need(plan_name not in files, 'Reserved generated maintenance plan path')
+          if maintenance:
+              need('infrastructure/protected_maintenance.py' in files, 'Maintenance controller missing')
+              files[plan_name] = canonical(dict(version=1,pr=pr_number,base=base,head=p['source'],merge=p['merge'],tree=p['tree'],run=p['run'],job=p['job'],attempt=p['attempt'],expires_at=p['maintenance_expires_at']))
           files.setdefault('infrastructure/__init__.py',b'')
           need(len(files) < 400 and sum(map(len,files.values())) <= 16_000_000 and {'infrastructure/runtime.py','infrastructure/release_contract.py','scripts/__init__.py','release_auth.py','release_contract.py'} <= set(files), 'Incomplete or oversized bundle')
           for n,raw in files.items():
@@ -273,6 +301,7 @@ jobs:
                           need(old_m['sequence']==state['sequence'] and old_m['bundle_sha256']==state['bundle'],'Unresolved previous update')
                   else:
                       need(state['sequence']==0,'Missing previous update history')
+                  need(not maintenance or now < p['maintenance_expires_at'] <= now+86400,'Maintenance authorization expired or too long')
                   claim=canonical(dict(version=1,repository_id=REPO_ID,host=host,sequence=p['sequence'],previous=p['previous'],bundle_sha256=p['bundle'],archive_sha256=digest(archive),issued_at=now,expires_at=now+86400))
                   s=subprocess.run(['ssh-keygen','-Y','sign','-f',str(key),'-n',UPDATE_NAMESPACE,'-'],input=claim,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=sign_env,timeout=30)
                   need(s.returncode==0 and verify_sig(tmp,claim,s.stdout,ADMIN_PUBLIC,UPDATE_NAMESPACE),'Admin signing failed or wrong signing key')
