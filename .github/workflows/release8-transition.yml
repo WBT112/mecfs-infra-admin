@@ -89,7 +89,19 @@ jobs:
               except urllib.error.HTTPError as e:
                   # Only job logs may redirect. Never forward the source token.
                   loc = e.headers.get('Location', '')
-                  need(raw and e.code in (301,302,303,307,308) and loc.startswith('https://'), 'Source API request refused')
+                  if not (raw and e.code in (301,302,303,307,308) and loc.startswith('https://')):
+                      # Fixed endpoint category only; never print request URL, response body or token.
+                      category = ('proposal-content' if path.startswith('contents/operator/') else
+                                  'git-blob' if path.startswith('git/blobs/') else
+                                  'git-tree' if path.startswith('git/trees/') else
+                                  'git-commit' if path.startswith('git/commits/') else
+                                  'pull-request' if path.startswith('pulls/') else
+                                  'main-ref' if path == 'git/ref/heads/main' else
+                                  'ci-job-log' if raw else
+                                  'ci-jobs' if '/jobs?' in path else
+                                  'ci-run' if path.startswith('actions/runs/') else 'other')
+                      print(f'Source API refused: {category}, HTTP {e.code}', flush=True)
+                      need(False, 'Source API request refused')
                   with urllib.request.urlopen(loc, timeout=40) as res:
                       body = res.read(12_000_001)
               need(len(body) <= 12_000_000, 'Source response too large')
