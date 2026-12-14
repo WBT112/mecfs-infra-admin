@@ -300,7 +300,7 @@ jobs:
           HOST_COMPONENT = 'infrastructure/host-component-release.md'
           RECOVERY = 'infrastructure/admin-recovery.md'
           GENERATED = {COMPONENT, REGISTRY, HOST_COMPONENT, RECOVERY, 'infrastructure/protected-maintenance.md',
-                       'infrastructure/issuer-enrollment.md', 'infrastructure/issuer-compatible.md',
+                       'infrastructure/issuer-enrollment.md', 'infrastructure/issuer-compatible.md', 'infrastructure/issuer-guard-successor.md',
                        'infrastructure/dev-relay-enrollment.md'}
           STATUS_BRANCHES = {'mcfeuer-wsl':'mecfs-infra-status-ci',
                              'mecfs-recherche01':'mecfs-infra-status-production'}
