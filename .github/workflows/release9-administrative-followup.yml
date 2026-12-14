@@ -1,0 +1,776 @@
+name: V9 administrative follow-up release
+run-name: V9 infrastructure ${{ inputs.operation }} ${{ inputs.proposal }}
+on:
+  workflow_dispatch:
+    inputs:
+      proposal:
+        description: Immutable reviewed proposal commit SHA
+        required: true
+        type: string
+      operation:
+        description: Review only or authorize the exact proposal
+        required: true
+        default: preview
+        type: choice
+        options:
+          - preview
+          - publish
+permissions: {}
+concurrency:
+  group: infrastructure-admin-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003'
+    environment: administrative-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Exakten CI-Stand prüfen, signieren und atomar veröffentlichen
+        shell: bash
+        env:
+          PROPOSAL: ${{ inputs.proposal }}
+          OPERATION: ${{ inputs.operation }}
+          RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
+          ADMIN_SIGNING_KEY: ${{ inputs.operation == 'publish' && secrets.ADMIN_SIGNING_KEY || '' }}
+          ADMIN_SIGNING_PASSPHRASE: ${{ inputs.operation == 'publish' && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ast, base64, hashlib, io, json, os, re, subprocess, tempfile, time, urllib.error, urllib.request, zipfile
+          from pathlib import Path, PurePosixPath
+
+          # Private deployment configuration; never print its contents.
+          try:
+              cfg = json.loads(os.environ['RELEASE_CONFIG'])
+              SRC = cfg['source_repository']
+              META = cfg['metadata_repository']
+              REPO_ID = cfg['source_repository_id']
+              ADMIN_PUBLIC = cfg['admin_public']
+              HOSTS = cfg['hosts']
+              WORKFLOW_ID = cfg['workflow_id']
+              WORKFLOW_PATH = cfg['workflow_path']
+              JOB_NAME = cfg['job_name']
+              RUNNER_PATTERN = cfg['runner_pattern']
+              MAILBOX_PREFIX = cfg['mailbox_prefix']
+              UPDATE_NAMESPACE = cfg['update_namespace']
+              RESULT_NAMESPACE = cfg['result_namespace']
+          except (ValueError, KeyError, TypeError):
+              raise SystemExit('Missing or invalid private release configuration') from None
+          def mask(value):
+              value = str(value).replace('%','%25').replace('\r','%0D').replace('\n','%0A')
+              print('::add-mask::' + value, flush=True)
+          for value in (SRC,META,REPO_ID,ADMIN_PUBLIC,WORKFLOW_ID,WORKFLOW_PATH,JOB_NAME,RUNNER_PATTERN,MAILBOX_PREFIX,UPDATE_NAMESPACE,RESULT_NAMESPACE):
+              mask(value)
+          for host,(suffix,public) in HOSTS.items():
+              mask(host)
+              mask(public)
+          def need(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+          def canonical(v):
+              return (json.dumps(v, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False) + '\n').encode('ascii')
+          def digest(raw):
+              return hashlib.sha256(raw).hexdigest()
+          def oid(s):
+              return isinstance(s, str) and re.fullmatch('[0-9a-f]{40}', s) is not None
+          def hexdigest(s):
+              return isinstance(s, str) and re.fullmatch('[0-9a-f]{64}', s) is not None
+          def pos(n):
+              return type(n) is int and 0 < n < 2**53
+          need(all(isinstance(x,str) and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',x) for x in (SRC,META)), 'Invalid repository configuration')
+          need(REPO_ID == 1483307280 and pos(WORKFLOW_ID), 'Invalid release anchors')
+          need(set(HOSTS)=={'mcfeuer-wsl','mecfs-recherche01'} and len({v[0] for v in HOSTS.values()})==2, 'Invalid host configuration')
+          need(all(re.fullmatch(r'[A-Za-z0-9_-]+',v) for v in (MAILBOX_PREFIX,UPDATE_NAMESPACE,RESULT_NAMESPACE)), 'Invalid protocol configuration')
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def api(path, *, raw=False):
+              req = urllib.request.Request('https://api.github.com/repos/' + SRC + '/' + path, headers={
+                  'Authorization': 'Bearer ' + os.environ['SOURCE_READ_TOKEN'],
+                  'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'administrative-release',
+              })
+              try:
+                  with opener.open(req, timeout=40) as res:
+                      body = res.read(12_000_001)
+              except urllib.error.HTTPError as e:
+                  # Only job logs may redirect. Never forward the source token.
+                  loc = e.headers.get('Location', '')
+                  need(raw and e.code in (301,302,303,307,308) and loc.startswith('https://'), 'Source API request refused')
+                  with urllib.request.urlopen(loc, timeout=40) as res:
+                      body = res.read(12_000_001)
+              need(len(body) <= 12_000_000, 'Source response too large')
+              return body if raw else json.loads(body)
+          def blob(sha):
+              need(oid(sha), 'Invalid blob identity')
+              x = api('git/blobs/' + sha)
+              need(x.get('encoding')=='base64' and isinstance(x.get('content'),str), 'Wrong blob encoding')
+              data = base64.b64decode(''.join(x['content'].split()), validate=True)
+              need(x['sha'] == sha and len(data) == x['size'] <= 4_000_000, 'Blob size or identity mismatch')
+              need(hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest() == sha, 'Git blob hash mismatch')
+              return data
+          def tree(sha, recursive=False):
+              need(oid(sha), 'Invalid tree identity')
+              x = api('git/trees/' + sha + ('?recursive=1' if recursive else ''))
+              need(x['sha'] == sha and x['truncated'] is False, 'Incomplete source tree')
+              return x['tree']
+          def entry(entries, name, kind):
+              matches = [x for x in entries if x['path'] == name and x['type'] == kind]
+              need(len(matches) == 1, 'Expected source entry missing')
+              return matches[0]['sha']
+          def commit(sha):
+              need(oid(sha), 'Invalid commit identity')
+              x = api('git/commits/' + sha)
+              need(x['sha'] == sha, 'Commit mismatch')
+              return x
+          def valid_name(name):
+              p = PurePosixPath(name)
+              return (re.fullmatch(r'[A-Za-z0-9_./-]{1,180}', name) is not None and not p.is_absolute()
+                  and str(p) == name and not any(x in ('.','..','__pycache__') for x in p.parts)
+                  and len(p.parts) >= 2 and p.parts[0] == 'infrastructure'
+                  and (p.suffix in ('.py','.yml','.md') or (p.parts[:2] == ('infrastructure','systemd') and p.suffix in ('.service','.timer'))))
+          def verify_sig(path, raw, sig, public, namespace):
+              allowed = path / 'verify.allowed'
+              signature = path / 'verify.sig'
+              allowed.write_text('verification ' + public + '\n', encoding='ascii')
+              signature.write_bytes(sig)
+              return subprocess.run(['ssh-keygen','-Y','verify','-f',str(allowed),'-I','verification','-n',namespace,'-s',str(signature)], input=raw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
+
+          for secret in ('SOURCE_READ_TOKEN','METADATA_WRITE_TOKEN'):
+              need(bool(os.environ.get(secret)), 'Missing required repository secret: ' + secret)
+          operation = os.environ['OPERATION']
+          need(operation in ('preview','publish'), 'Unknown operator choice')
+          need(operation=='preview' or bool(os.environ.get('ADMIN_SIGNING_KEY')), 'Missing admin signing key')
+          ref = os.environ['PROPOSAL']
+          need(oid(ref), 'Use the full immutable proposal commit SHA')
+          mask(ref)
+          proposal_obj = api('contents/operator/admin-proposal.json?ref=' + ref)
+          proposal_raw = blob(proposal_obj['sha'])
+          p = json.loads(proposal_raw)
+          def target_need(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+
+
+          def target_digest(value):
+              return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+          def target_positive(value):
+              return type(value) is int and 0 < value < 2**53
+
+
+          def target_selection(v):
+              return (
+                  isinstance(v, dict)
+                  and set(v) == {"sequence", "bundle", "previous"}
+                  and target_positive(v["sequence"])
+                  and target_digest(v["bundle"])
+                  and target_digest(v["previous"])
+                  and v["bundle"] != v["previous"]
+              )
+
+
+          def validate_targets(p, hosts):
+              targets, unchanged = p["targets"], p["unchanged"]
+              target_need(
+                  isinstance(targets, dict)
+                  and isinstance(unchanged, dict)
+                  and bool(targets)
+                  and not (set(targets) & set(unchanged))
+                  and set(targets) | set(unchanged) == set(hosts),
+                  "Wrong explicit host partition",
+              )
+              for v in targets.values():
+                  target_need(
+                      isinstance(v, dict)
+                      and set(v) == {"sequence", "previous", "bundle", "component_plan_sha256", "archive_sha256"}
+                      and target_selection({k: v[k] for k in ("sequence", "previous", "bundle")})
+                      and v["sequence"] >= 8
+                      and target_digest(v["archive_sha256"])
+                      and (v["component_plan_sha256"] is None or target_digest(v["component_plan_sha256"])),
+                      "Wrong reviewed target identity",
+                  )
+              target_need(all(target_selection(v) for v in unchanged.values()), "Wrong unchanged host identity")
+
+
+          def host_decision(host, state, prior, *, target, unchanged, archive_sha, now):
+              """Decide only after authenticated canonical metadata and archive verification."""
+              target_need(
+                  isinstance(state, dict)
+                  and set(state) == {"version", "host", "status", "sequence", "bundle", "previous"}
+                  and type(state["version"]) is int
+                  and state["version"] == 1
+                  and state["host"] == host
+                  and state["status"] == "selected",
+                  "Invalid signed host selection",
+              )
+              current = {k: state[k] for k in ("sequence", "bundle", "previous")}
+              target_need(target_selection(current), "Invalid signed host identity")
+              target_need(
+                  isinstance(prior, dict)
+                  and set(prior)
+                  == {
+                      "version",
+                      "repository_id",
+                      "host",
+                      "sequence",
+                      "previous",
+                      "bundle_sha256",
+                      "archive_sha256",
+                      "issued_at",
+                      "expires_at",
+                  }
+                  and type(prior["version"]) is int
+                  and prior["version"] == 1
+                  and target_positive(prior["sequence"])
+                  and prior["host"] == host
+                  and target_positive(prior["issued_at"])
+                  and target_positive(prior["expires_at"])
+                  and 0 < prior["expires_at"]-prior["issued_at"] <= 86400
+                  and all(target_digest(prior[k]) for k in ("previous", "bundle_sha256", "archive_sha256")),
+                  "Wrong prior signed update",
+              )
+              last = dict(
+                  sequence=prior["sequence"], bundle=prior["bundle_sha256"], previous=prior["previous"]
+              )
+              if target is None:
+                  target_need(
+                      current == unchanged and last == current,
+                      "Unchanged host has outstanding update or drift",
+                  )
+                  return "unchanged"
+              want = {k: target[k] for k in ("sequence", "bundle", "previous")}
+              target_need(target_selection(want) and target_digest(archive_sha), "Invalid target/archive identity")
+              if current == want:
+                  target_need(
+                      last == want and prior["archive_sha256"] == archive_sha,
+                      "Selected target archive differs",
+                  )
+                  return "selected"
+              target_need(
+                  current["sequence"] + 1 == want["sequence"] and current["bundle"] == want["previous"],
+                  "Signed predecessor differs",
+              )
+              if last == current:
+                  return "publish"
+              target_need(last == want and prior["archive_sha256"] == archive_sha, "Different update is outstanding")
+              return "received" if now < prior["expires_at"] else "publish"
+
+          common = {'version','revision','tree','run','job','attempt','targets','unchanged'}
+          need(isinstance(p,dict) and proposal_raw==canonical(p) and set(p)==common and type(p['version']) is int and p['version']==10,'Invalid V9 follow-up proposal')
+          need(all(oid(p[k]) for k in ('revision','tree')) and all(pos(p[k]) for k in ('run','job','attempt')),'Invalid proposal identity')
+          validate_targets(p, HOSTS)
+          for k in ('revision','tree','run','job'):
+              mask(p[k])
+          def verify_current_main():
+              need(api('git/ref/heads/main')['object']['sha']==p['revision'] and commit(p['revision'])['tree']['sha']==p['tree'],'Main changed')
+              rows=api('actions/workflows/'+str(WORKFLOW_ID)+'/runs?branch=main&head_sha='+p['revision']+'&per_page=100')
+              need(rows['total_count']==len(rows['workflow_runs'])<=100,'Incomplete Main history')
+              eligible=[v for v in rows['workflow_runs'] if v.get('event') in ('push','workflow_dispatch')]
+              need(eligible and all(pos(v.get('id')) for v in eligible) and max(v['id'] for v in eligible)==p['run'],'Not latest Main run')
+              run=api('actions/runs/'+str(p['run']))
+              need(run['id']==p['run'] and run['run_attempt']==p['attempt'] and run['repository']['id']==REPO_ID and run['head_repository']['id']==REPO_ID and run['head_branch']=='main' and run['head_sha']==p['revision'] and run['head_commit']['id']==p['revision'] and run['head_commit']['tree_id']==p['tree'] and run['event'] in ('push','workflow_dispatch') and run['workflow_id']==WORKFLOW_ID and run['path']==WORKFLOW_PATH and run['status']=='completed' and run['conclusion']=='success','Exact Main CI not successful')
+              jobs=api('actions/runs/'+str(p['run'])+'/attempts/'+str(p['attempt'])+'/jobs?per_page=100')
+              need(jobs['total_count']==len(jobs['jobs'])==1,'Wrong job count')
+              j=jobs['jobs'][0]
+              need(j['id']==p['job'] and j['run_id']==p['run'] and j['run_attempt']==p['attempt'] and j['head_sha']==p['revision'] and j['name']==JOB_NAME and j['status']=='completed' and j['conclusion']=='success' and re.fullmatch(RUNNER_PATTERN,j.get('runner_name') or '') and set(j['labels'])=={'self-hosted','Linux','X64','mecfs-linux-ci-pool'},'Wrong Main job')
+              def step(name):
+                  rows=[x for x in j['steps'] if x['name']==name]
+                  need(len(rows)==1 and rows[0]['status']=='completed' and rows[0]['conclusion']=='success' and pos(rows[0]['number']),'Missing successful Main step')
+                  return rows[0]['number']
+              prefix='Main CI exact proof '+p['revision']+' '+p['tree']+' '
+              proof=[x['name'] for x in j['steps'] if x['name'].startswith('Main CI exact proof ')]
+              need(len(proof)==1 and proof[0].startswith(prefix) and (proof[0][len(prefix):]=='unavailable' or hexdigest(proof[0][len(prefix):])),'Missing exact Main receipt')
+              names=['Verify restricted Linux identity','Capture exact main proof identity','Classify exact PR file changes','Prepare isolated job and install dependencies','Dependency and static checks','Capture CI environment fingerprint','Find reusable PR full-test proof','Full synthetic Linux tests','Publish synthetic JUnit results','Remove isolated job files',proof[0]]
+              order=[step(name) for name in names]
+              need(order==sorted(set(order)),'Wrong Main step order')
+              if run['event']=='workflow_dispatch':
+                  parents=commit(p['revision'])['parents']
+                  exact=[x['name'] for x in j['steps'] if re.fullmatch(r'Queue main exact proof [1-9][0-9]* [a-f0-9]{40} '+p['revision']+' '+p['tree'],x['name'])]
+                  need(p['attempt']==1 and len(parents)==2 and len(exact)==1 and exact[0].split()[5]==parents[0]['sha'] and step('Verify pinned queue main identity')<step('Capture exact main proof identity')<step(exact[0])<step(proof[0]),'Wrong Main dispatch')
+              need(api('actions/runs/'+str(p['run']))==run and api('git/ref/heads/main')['object']['sha']==p['revision'],'Main CI changed')
+          verify_current_main()
+          COMPONENT = 'infrastructure/component-release.md'
+          REGISTRY = 'infrastructure/registry-enrollment.md'
+          HOST_COMPONENT = 'infrastructure/host-component-release.md'
+          GENERATED = {COMPONENT, REGISTRY, HOST_COMPONENT, 'infrastructure/protected-maintenance.md',
+                       'infrastructure/issuer-enrollment.md', 'infrastructure/issuer-compatible.md',
+                       'infrastructure/dev-relay-enrollment.md'}
+          STATUS_BRANCHES = {'mcfeuer-wsl':'mecfs-infra-status-ci',
+                             'mecfs-recherche01':'mecfs-infra-status-production'}
+          def archive_members(archive, expected):
+              need(0 < len(archive) <= 2_000_000, 'Invalid archive size')
+              files = {}
+              total = 0
+              with zipfile.ZipFile(io.BytesIO(archive)) as z:
+                  need(0 < len(z.infolist()) <= 400, 'Invalid archive inventory')
+                  for info in z.infolist():
+                      n = info.filename
+                      total += info.file_size
+                      name_ok = n in {'manifest.json','release_auth.py','release_contract.py'} or valid_name(n) or (
+                          n.startswith('scripts/') and n.endswith(('.py','.yml','.md'))
+                          and str(PurePosixPath(n)) == n
+                          and re.fullmatch(r'[A-Za-z0-9_./-]{1,180}',n)
+                          and not any(part in ('.','..','__pycache__') for part in PurePosixPath(n).parts))
+                      need(name_ok and n not in files and not info.is_dir()
+                           and info.external_attr >> 16 == 0o100644 and not info.flag_bits & 1
+                           and info.compress_type in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED)
+                           and 0 <= info.file_size <= 4_000_000 and total <= 16_000_000,
+                           'Unsafe archive member')
+                      files[n] = z.read(info)
+              need({'manifest.json','release_auth.py','release_contract.py',
+                    'scripts/__init__.py','infrastructure/__init__.py',
+                    'infrastructure/runtime.py','infrastructure/release_contract.py',REGISTRY} <= set(files),
+                    'Not a V9 enrolled archive')
+              manifest = files.pop('manifest.json')
+              need(digest(manifest)==expected and manifest==canonical({n:digest(raw) for n,raw in files.items()}),
+                   'Wrong complete archive manifest')
+              for n,raw in files.items():
+                  if n.endswith('.py'):
+                      compile(raw,n,'exec',dont_inherit=True)
+              return files
+
+          def enrolled_policy(files, host):
+              raw = files[REGISTRY]
+              v = json.loads(raw)
+              required = {'version','host','guards_sha256','policy_sha256'}
+              version = v.get('version')
+              if host == 'mcfeuer-wsl':
+                  required |= {'baseline','policy'}
+              elif version == 2:
+                  required |= {'policy'}
+              need(set(v)==required and raw==canonical(v) and type(version) is int
+                   and (version==1 or (host=='mecfs-recherche01' and version==2))
+                   and v['host']==host and hexdigest(v['guards_sha256'])
+                   and hexdigest(v['policy_sha256']), 'Wrong V9 registry enrollment')
+              if 'policy' in v:
+                  policy = json.dumps(v['policy'],sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode('ascii')
+                  need(digest(policy)==v['policy_sha256'],'Wrong enrolled policy digest')
+              return v
+
+          def paired_enrollment(before, after, targets, source_entries, predecessor_selections=None):
+              ci,vm=(enrolled_policy(before[h],h) for h in ('mcfeuer-wsl','mecfs-recherche01'))
+              c,v=(enrolled_policy(after[h],h) for h in ('mcfeuer-wsl','mecfs-recherche01'))
+              need(ci['guards_sha256']==vm['guards_sha256']==c['guards_sha256']==v['guards_sha256'],
+                   'Guard changes require a separate native transition')
+              need(ci['policy_sha256']==vm['policy_sha256'] and c['policy_sha256']==v['policy_sha256'],
+                   'Host policy pair differs')
+              # No resetting acknowledged scope history, even on a policy change.
+              old_baseline=ci['baseline']; new_baseline=c['baseline']
+              need(set(old_baseline)==set(new_baseline)=={'sequence','registry','approval','slot'}
+                   and all(old_baseline[k]==new_baseline[k] for k in ('sequence','registry','approval')),
+                   'Registry history baseline changed')
+              if predecessor_selections is not None:
+                  need(old_baseline['slot']==predecessor_selections['mecfs-recherche01'],'Current VM selection differs from enrolled baseline')
+              vm_target=targets.get('mecfs-recherche01')
+              if vm_target is None:
+                  need(new_baseline['slot']==old_baseline['slot'],'Unexpected VM slot change')
+              else:
+                  need('mcfeuer-wsl' in targets and new_baseline['slot']=={k:vm_target[k] for k in ('sequence','bundle','previous')},
+                       'VM follow-up requires paired CI slot rebind')
+              changed=c['policy_sha256']!=ci['policy_sha256']
+              if changed:
+                  need(set(targets)=={'mcfeuer-wsl','mecfs-recherche01'} and v['version']==2 and v['policy']==c['policy'],
+                       'Policy change requires paired full VM policy')
+                  policy=c['policy']
+                  # Host decoders validate the detailed supported policy semantics;
+                  # refuse malformed records here without executing candidate code.
+                  need(isinstance(policy,dict) and type(policy.get('version')) is int
+                       and policy['version']==4 and set(policy)=={'version','approved','revoked','criteria','navigation'}
+                       and isinstance(policy['criteria'],dict) and isinstance(policy['navigation'],dict),
+                       'Follow-up policy must use supported V4 schema')
+                  for field in ('approved','revoked'):
+                      values=policy[field]
+                      need(isinstance(values,list) and all(hexdigest(x) for x in values)
+                           and values==sorted(set(values)), 'Invalid scope digest list')
+                  need(not set(policy['approved']) & set(policy['revoked']), 'Conflicting policy digests')
+                  criteria,nav=policy['criteria'],policy['navigation']
+                  need(set(criteria)=={'domains','denied_domains','denied_urls','denied_keys','states','categories','media','max_attempts','max_seconds','max_bytes'}
+                       and criteria['domains']==[]
+                       and set(nav)=={'roots','max_depth','max_links'} and nav['roots']==[]
+                       and all(nav[k] is None or pos(nav[k]) for k in ('max_depth','max_links')),
+                       'Wrong V4 criteria or navigation fields')
+                  for field in ('denied_domains','denied_urls','denied_keys','states','categories','media'):
+                      values=criteria[field]
+                      need(isinstance(values,list) and all(isinstance(x,str) and x for x in values)
+                           and values==sorted(set(values)), 'Invalid V4 criteria list')
+                  need(bool(criteria['states']) and set(criteria['states']) <= {'14','16'}
+                       and bool(criteria['categories']) and bool(criteria['media'])
+                       and all(type(criteria[k]) is int and lo<=criteria[k]<=hi for k,lo,hi in
+                               (('max_attempts',1,100),('max_seconds',5,3600),('max_bytes',1,8388608))),
+                       'Wrong V4 resource or regional criteria')
+              elif v['version']==2:
+                  need(v['policy']==c['policy'],'VM policy bytes differ')
+              if v['version']==2 and (changed or vm['version']!=2):
+                  for name in ('infrastructure/registry_enrollment.py','infrastructure/registry_release.py'):
+                      e=source_entries.get(name,{})
+                      need(e.get('type')=='blob' and e.get('mode')=='100644' and after['mecfs-recherche01'].get(name)==blob(e['sha']),
+                           'Missing exact receiving policy implementation')
+              need(vm['version']!=2 or v['version']==2,'Cannot remove VM policy enforcement')
+              return changed
+
+          def guard_inventory(files, tree_id):
+              frozen = ast.parse(files['scripts/ci_reuse.py'])
+              defs = [n for n in frozen.body if isinstance(n,ast.Assign) and len(n.targets)==1
+                      and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='GUARDS']
+              need(len(defs)==1,'Missing enrolled guard definition')
+              guards=ast.literal_eval(defs[0].value)
+              need(isinstance(guards,tuple) and guards and all(isinstance(g,str) and g for g in guards),
+                   'Invalid enrolled guard definition')
+              selected={}
+              for item in tree(tree_id,recursive=True):
+                  n=item['path']
+                  if any(n==g or n.startswith(g+'/') for g in guards):
+                      need(n not in selected and oid(item['sha']), 'Ambiguous guard tree')
+                      selected[n]=(item['mode'],item['type'],item['sha'])
+              need(all(n in selected and selected[n][:2]==('100644','blob') for n in
+                       (WORKFLOW_PATH,'scripts/ci_reuse.py')), 'Missing trusted guards')
+              return selected
+
+          def guard_identity(files, tree_id):
+              return digest(canonical(guard_inventory(files,tree_id)))
+
+          def checked_component(raw, host, target, *, historical=False):
+              if raw is None:
+                  need(target['component_plan_sha256'] is None, 'Missing reviewed component plan')
+                  return
+              need(0<len(raw)<=1_950_000 and digest(raw)==target['component_plan_sha256'],
+                   'Wrong reviewed component plan')
+              v=json.loads(raw)
+              need(raw==canonical(v) and set(v)=={'version','host','revision','tree','files'}
+                   and type(v['version']) is int and v['version']==1 and v['host']==host
+                   and (historical or (v['revision']==p['revision'] and v['tree']==p['tree']))
+                   and isinstance(v['files'],list) and 1<=len(v['files'])<=80,
+                   'Wrong component plan identity')
+              seen=set()
+              for row in v['files']:
+                  need(isinstance(row,dict) and set(row)=={'component','file','previous','sha256','content'}
+                       and isinstance(row['component'],str)
+                       and re.fullmatch(r'[a-z][a-z0-9_-]{0,95}',row['component'])
+                       and row['component']!='receipt-issuer'
+                       and isinstance(row['file'],str) and re.fullmatch(r'[A-Za-z0-9_./-]{1,180}',row['file'])
+                       and not row['file'].startswith('/') and str(PurePosixPath(row['file']))==row['file']
+                       and not any(part in ('.','..') for part in PurePosixPath(row['file']).parts)
+                       and (row['previous'] is None or hexdigest(row['previous']))
+                       and hexdigest(row['sha256']) and isinstance(row['content'],str)
+                       and digest(base64.b64decode(row['content'],validate=True))==row['sha256'],
+                       'Unsafe or mismatched component payload')
+                  identity=(row['component'],row['file'])
+                  need(identity not in seen,'Duplicate component target')
+                  seen.add(identity)
+
+          def checked_host_component(raw, host, target, source_entries, mapping):
+              # The proposal commit binds this reserved V2 manifest and its
+              # exact source mapping. No candidate code executes in the signer.
+              need(0<len(raw)<=1_900_000,'Invalid host component manifest size')
+              v=json.loads(raw)
+              need(raw==canonical(v) and set(v)=={'version','host','source_revision','source_tree','previous_slot','sequence','targets'}
+                   and type(v['version']) is int and v['version']==2 and v['host']==host
+                   and v['source_revision']==p['revision'] and v['source_tree']==p['tree']
+                   and v['previous_slot']==target['previous'] and v['sequence']==target['sequence']
+                   and isinstance(v['targets'],list) and 1<=len(v['targets'])<=48,
+                   'Wrong host component plan identity')
+              seen=set()
+              sources=set()
+              effects=False
+              total=0
+              for row in v['targets']:
+                  need(isinstance(row,dict) and set(row)=={'kind','name','operation','previous','previous_mode','sha256','content','owner','group','mode','effect','resources'},
+                       'Wrong host component fields')
+                  kind,name=row['kind'],row['name']
+                  need(kind in ('handler','service','profile','runtime') and isinstance(name,str)
+                       and re.fullmatch(r'[a-z][a-z0-9-]{0,39}',name)
+                       and row['owner']==row['group']=='root' and row['mode']==('0444' if kind=='handler' else '0644')
+                       and row['operation'] in ('create','replace')
+                       and (row['operation']=='create')==(row['previous'] is None)
+                       and (row['previous_mode'] is None)==(row['previous'] is None)
+                       and (row['previous'] is None or hexdigest(row['previous']) and row['previous_mode'] in ('0444','0644'))
+                       and hexdigest(row['sha256']) and row['previous']!=row['sha256']
+                       and isinstance(row['content'],str) and row['effect'] in ('none','start','restart')
+                       and (kind!='service' or row['effect']==('start' if row['previous'] is None else 'restart'))
+                       and (kind=='service' or row['effect']!='start'),
+                       'Unqualified host component target')
+                  identity=kind+'/'+name
+                  need(identity not in seen,'Duplicate host component target')
+                  seen.add(identity)
+                  effects=effects or row['effect']!='none'
+                  content=base64.b64decode(row['content'],validate=True)
+                  total+=len(content)
+                  need(0<len(content)<=256_000 and total<=1_400_000 and digest(content)==row['sha256']
+                       and base64.b64encode(content).decode('ascii')==row['content'],
+                       'Wrong host component bytes')
+                  if kind=='service':
+                      r=row['resources']
+                      need(isinstance(r,dict) and set(r)=={'memory_mb','cpu_percent'}
+                           and type(r['memory_mb']) is int and 32<=r['memory_mb']<=32768
+                           and type(r['cpu_percent']) is int and 1<=r['cpu_percent']<=400,
+                           'Invalid fixed service resources')
+                      expected=('[Unit]\nDescription=ME signed component '+name+'\n[Service]\nType=simple\nDynamicUser=yes\n'
+                                'NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nCapabilityBoundingSet=\n'
+                                +'MemoryMax='+str(r['memory_mb'])+'M\nCPUQuota='+str(r['cpu_percent'])+'%\n'
+                                +'ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/mecfs-infra-components/'+name+'.py\n'
+                                'Restart=on-failure\n[Install]\nWantedBy=multi-user.target\n').encode('ascii')
+                      need(content==expected,'Service is not fixed unprivileged template')
+                  else:
+                      need(row['resources'] is None and identity in mapping,'Missing reviewed host source')
+                      source=mapping[identity]
+                      e=source_entries.get(source,{})
+                      need(isinstance(source,str) and source.startswith(('infrastructure/','scripts/'))
+                           and e.get('type')=='blob' and e.get('mode')=='100644' and oid(e['sha'])
+                           and content==blob(e['sha']),'Host payload differs from tested source')
+                      sources.add(identity)
+                      if kind=='handler':
+                          compile(content,name+'.py','exec',dont_inherit=True)
+                      else:
+                          data=json.loads(content)
+                          need(content==canonical(data) and isinstance(data,dict) and data.get('version')==1 and data.get('id')==name,
+                               'Invalid host component data')
+              need(effects and sources==set(mapping)
+                   and all('handler/'+n.split('/',1)[1] in seen for n in seen if n.startswith('service/')),
+                   'Missing reviewed host source or observable effect')
+
+          def validate_followup(before, after, *, host, target, source_entries, host_sources=None):
+              relay='infrastructure/dev-relay-enrollment.md'
+              retired_relay=host=='mecfs-recherche01' and relay in before and relay not in after
+              if retired_relay:
+                  record=json.loads(before[relay])
+                  need(COMPONENT in before and record.get('plan')==digest(before[COMPONENT]),
+                       'Relay retirement lacks exact completed predecessor plan')
+              for name in GENERATED-{COMPONENT,REGISTRY,HOST_COMPONENT}:
+                  if retired_relay and name==relay:
+                      continue
+                  need(before.get(name)==after.get(name),'Migration record changed')
+              enrolled_policy(after,host)
+              need(before.get(COMPONENT)==after.get(COMPONENT) or 'infrastructure/dev-relay-enrollment.md' not in after,
+                   'Changed component plan requires completed relay retirement')
+              checked_component(after.get(COMPONENT),host,target,historical=before.get(COMPONENT)==after.get(COMPONENT))
+              if HOST_COMPONENT in after:
+                  need(before.get(HOST_COMPONENT)!=after[HOST_COMPONENT] and isinstance(host_sources,dict),
+                       'Host component plan must bind fresh generation and source map')
+                  checked_host_component(after[HOST_COMPONENT],host,target,source_entries,host_sources)
+              else:
+                  need(host_sources is None,'Unexpected host source mapping')
+              changes=[]
+              for name in sorted(set(before)|set(after)):
+                  if before.get(name)==after.get(name):
+                      continue
+                  changes.append(name)
+                  if name in {COMPONENT,REGISTRY,HOST_COMPONENT} or (retired_relay and name==relay):
+                      continue
+                  need(name.startswith('infrastructure/') and name not in GENERATED,
+                       'Frozen/native member changed; separate transition required')
+                  if name not in after:
+                      need(name not in source_entries,'Removed member still exists in reviewed source')
+                  else:
+                      e=source_entries.get(name,{})
+                      need(e.get('type')=='blob' and e.get('mode') in ('100644','100755')
+                           and valid_name(name) and after[name]==blob(e['sha']),
+                           'Changed member does not match verified Main')
+              return changes
+
+          def stable_status(raw, *, host, selection, now, prior_files=None):
+              v=json.loads(raw)
+              need(raw==canonical(v) and type(v.get('version')) is int and v['version']==1 and v.get('host')==host
+                   and v.get('selection')==selection and pos(v.get('observed_window'))
+                   and v['observed_window']%900==0 and 0<=now-v['observed_window']<=1800,
+                   'Missing fresh signed host status')
+              tx=v.get('transaction')
+              native=v.get('native')
+              need(v.get('cycle') in ('idle','already-applied','applied','registry-reconciled')
+                   and (tx is None or tx.get('phase') in ('done','cancelled'))
+                   and isinstance(native,dict) and native.get('ready') is True
+                   and oid(native.get('revision')) and 'action_required' not in v,
+                   'Host transaction or native service requires recovery')
+              if prior_files is not None:
+                  plan = prior_files.get(COMPONENT if host=='mecfs-recherche01' else 'infrastructure/protected-maintenance.md')
+                  need(plan is None or tx=={'plan':digest(plan),'phase':'done'},
+                       'Prior selected plan has not completed')
+                  old_host=prior_files.get(HOST_COMPONENT)
+                  need(old_host is None or v.get('host_component')=={'plan':digest(old_host),'phase':'done'},
+                       'Prior host component effect has not completed')
+              return v
+
+          def review_changes(after, changes):
+              details=list(changes)
+              if COMPONENT in changes and COMPONENT in after:
+                  plan=json.loads(after[COMPONENT])
+                  details.extend('component '+r['component']+'/'+r['file']+' '+(r['previous'] or 'absent')[:12]+' -> '+r['sha256'][:12] for r in plan['files'])
+              if HOST_COMPONENT in changes and HOST_COMPONENT in after:
+                  plan=json.loads(after[HOST_COMPONENT])
+                  details.extend('host '+r['kind']+'/'+r['name']+' '+(r['previous'] or 'absent')[:12]+' -> '+r['sha256'][:12] for r in plan['targets'])
+              return details
+
+          source_entries={e['path']:e for e in tree(p['tree'],recursive=True)}
+          proposal_entries=tree(commit(ref)['tree']['sha'],recursive=True)
+          archives={}
+          reviewed={}
+          host_sources={}
+          for host,target in p['targets'].items():
+              archive=blob(entry(proposal_entries,'operator/bundle-'+host+'.zip','blob'))
+              need(digest(archive)==target['archive_sha256'],'Wrong reviewed archive digest')
+              reviewed[host]=archive_members(archive,target['bundle'])
+              checked_component(reviewed[host].get(COMPONENT),host,target,historical=True)
+              archives[host]=archive
+              if HOST_COMPONENT in reviewed[host]:
+                  source_raw=blob(entry(proposal_entries,'operator/host-component-sources-'+host+'.json','blob'))
+                  mapping=json.loads(source_raw)
+                  need(isinstance(mapping,dict) and canonical(mapping)==source_raw,'Noncanonical host source mapping')
+                  host_sources[host]=mapping
+                  checked_host_component(reviewed[host][HOST_COMPONENT],host,target,source_entries,mapping)
+          print('PASS exact reviewed V9 archives and full Main CI')
+          os.umask(0o077)
+          with tempfile.TemporaryDirectory(prefix='admin-release-') as tmp:
+              tmp = Path(tmp)
+              bare = tmp / 'metadata.git'
+              auth = base64.b64encode(('x-access-token:' + os.environ['METADATA_WRITE_TOKEN']).encode()).decode()
+              print('::add-mask::' + auth,flush=True)
+              git_env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0='Authorization: Basic ' + auth, GIT_AUTHOR_NAME='ME Infra Admin', GIT_AUTHOR_EMAIL='infra-admin@users.noreply.github.com', GIT_COMMITTER_NAME='ME Infra Admin', GIT_COMMITTER_EMAIL='infra-admin@users.noreply.github.com')
+              # No signing key, passphrase or source token in Git's environment.
+              for k in ('ADMIN_SIGNING_KEY','ADMIN_SIGNING_PASSPHRASE','SOURCE_READ_TOKEN','METADATA_WRITE_TOKEN','RELEASE_CONFIG','PROPOSAL','OPERATION'):
+                  git_env.pop(k,None)
+              subprocess.run(['git','init','--bare','--template=',str(bare)],env=git_env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              def git(*args,data=None):
+                  q = subprocess.run(['git','--git-dir='+str(bare),*args],input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=git_env,timeout=60)
+                  need(q.returncode == 0,'Metadata Git operation failed: '+args[0])
+                  return q.stdout
+              git('remote','add','origin','https://github.com/'+META+'.git')
+              names = [f'{MAILBOX_PREFIX}{kind}-{suffix}' for suffix,_ in HOSTS.values() for kind in ('update','result')] + list(STATUS_BRANCHES.values())
+              def fetch():
+                  git('fetch','--no-tags','--no-recurse-submodules','origin',*[f'refs/heads/{n}:refs/remotes/origin/{n}' for n in names])
+              def local(n):
+                  return 'refs/remotes/origin/'+n
+              def tip(n):
+                  return git('rev-parse','--verify',local(n)).decode().strip()
+              def read_tree(n,expected,empty=False,ref_override=None):
+                  raw = git('ls-tree','-z',ref_override or local(n))
+                  if not raw and empty:
+                      return {}
+                  entries = {}
+                  for line in raw.rstrip(b'\0').split(b'\0'):
+                      meta,name = line.decode('ascii').split('\t')
+                      mode,typ,sha = meta.split(' ')
+                      need(mode=='100644' and typ=='blob' and oid(sha) and name not in entries,'Unsafe metadata tree')
+                      size = int(git('cat-file','-s',sha))
+                      need(0<size<=(2_000_000 if name=='bundle.zip' else 8192),'Oversized metadata blob')
+                      entries[name] = git('cat-file','blob',sha)
+                  need(set(entries)==set(expected),'Unexpected metadata files')
+                  return entries
+              fetch()
+              observed_tips={n:tip(n) for n in names}
+              now=int(time.time())
+              decisions={}
+              previous_files={}
+              predecessor_selections={}
+              for host,(suffix,public) in HOSTS.items():
+                  expected=p['targets'].get(host)
+                  archive=archives.get(host)
+                  result_name=f'{MAILBOX_PREFIX}result-{suffix}'
+                  update_name=f'{MAILBOX_PREFIX}update-{suffix}'
+                  result=read_tree(result_name,('result.json','result.sig'))
+                  raw=result['result.json']
+                  need(verify_sig(tmp,raw,result['result.sig'],public,RESULT_NAMESPACE),'Host selection signature refused')
+                  state=json.loads(raw)
+                  need(raw==canonical(state),'Noncanonical host selection')
+                  old=read_tree(update_name,('manifest.json','manifest.sig','bundle.zip'))
+                  old_raw=old['manifest.json']
+                  need(verify_sig(tmp,old_raw,old['manifest.sig'],ADMIN_PUBLIC,UPDATE_NAMESPACE),'Prior admin update signature refused')
+                  old_m=json.loads(old_raw)
+                  need(old_raw==canonical(old_m) and old_m['repository_id']==REPO_ID and digest(old['bundle.zip'])==old_m['archive_sha256'],'Prior update mismatch')
+                  decision=host_decision(host,state,old_m,target=expected,unchanged=p['unchanged'].get(host),archive_sha=digest(archive) if archive is not None else None,now=now)
+                  selected={k:state[k] for k in ('sequence','bundle','previous')}
+                  last={'sequence':old_m['sequence'],'bundle':old_m['bundle_sha256'],'previous':old_m['previous']}
+                  predecessor_selection=selected if decision!='selected' else {
+                      'sequence':expected['sequence']-1,'bundle':expected['previous']}
+                  if selected != last or decision=='selected':
+                      # Locate the independently signed predecessor of the
+                      # exact proposal, including a partially selected pair.
+                      commits=git('rev-list','--first-parent','--max-count=32',tip(update_name)).decode().splitlines()
+                      for parent in commits[1:]:
+                          predecessor=read_tree(update_name,('manifest.json','manifest.sig','bundle.zip'),ref_override=parent)
+                          pr=predecessor['manifest.json']
+                          need(verify_sig(tmp,pr,predecessor['manifest.sig'],ADMIN_PUBLIC,UPDATE_NAMESPACE),'Predecessor signature refused')
+                          pm=json.loads(pr)
+                          need(pr==canonical(pm) and pm['host']==host and pm['repository_id']==REPO_ID
+                               and digest(predecessor['bundle.zip'])==pm['archive_sha256'],'Wrong predecessor archive')
+                          prior_selection={'sequence':pm['sequence'],'bundle':pm['bundle_sha256'],'previous':pm['previous']}
+                          if all(prior_selection[k]==v for k,v in predecessor_selection.items()):
+                              old=predecessor
+                              break
+                          need(prior_selection==last and pm['archive_sha256']==old_m['archive_sha256'],'Unrelated update in predecessor chain')
+                      else:
+                          need(False,'Missing actual selected predecessor; recovery required')
+                  before=archive_members(old['bundle.zip'],predecessor_selection['bundle'])
+                  previous_files[host]=before
+                  previous_claim=json.loads(old['manifest.json'])
+                  predecessor_selections[host]={'sequence':previous_claim['sequence'],'bundle':previous_claim['bundle_sha256'],'previous':previous_claim['previous']}
+                  if decision=='publish':
+                      status=read_tree(STATUS_BRANCHES[host],('status.json','status.sig'))
+                      need(verify_sig(tmp,status['status.json'],status['status.sig'],public,'mecfs-infra-host-status-v1'),'Host status signature refused')
+                      stable_status(status['status.json'],host=host,selection=selected,now=now,prior_files=before)
+                  if expected is not None:
+                      changes=validate_followup(before,reviewed[host],host=host,target=expected,source_entries=source_entries,host_sources=host_sources.get(host))
+                      need(bool(changes),'No actual follow-up changes')
+                      changes=review_changes(reviewed[host],changes)
+                  else:
+                      changes=[]
+                  decisions[host]=(decision,update_name,changes)
+              proposed_files={h:reviewed.get(h,previous_files[h]) for h in HOSTS}
+              # Repeated selected targets compare equal to their own archive.
+              # The proposal still binds the paired target identities.
+              policy_changed=paired_enrollment(previous_files,proposed_files,p['targets'],source_entries,predecessor_selections)
+              ci=enrolled_policy(previous_files['mcfeuer-wsl'],'mcfeuer-wsl')
+              vm=enrolled_policy(previous_files['mecfs-recherche01'],'mecfs-recherche01')
+              need(ci['guards_sha256']==vm['guards_sha256'] and ci['policy_sha256']==vm['policy_sha256'],
+                   'Host policy or guard enrollment differs')
+              candidate_guard=guard_identity(previous_files['mcfeuer-wsl'],p['tree'])
+              guard_changed=candidate_guard!=ci['guards_sha256']
+              if guard_changed:
+                  need(operation=='preview','Guard changes require a supported native transition')
+                  print('REVIEW ONLY: changed native guard; no publication permitted')
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+                  f.write('## V9 administrative follow-up\n\nProposal: `'+ref+'`\n\nMode: '+operation+'\n\n')
+                  for host,(decision,_,changes) in decisions.items():
+                      f.write('- '+host+': '+decision+'; changed members: '+', '.join(changes)+'\n')
+                  f.write('\nRegistry policy change: '+str(policy_changed)+'\n')
+                  f.write('\nGuard: `'+ci['guards_sha256']+'` -> `'+candidate_guard+'`\n')
+                  if guard_changed:
+                      f.write('\nGuard change requires a native transition; publish remains disabled.\n')
+                  f.write('\nPublication is not host acceptance. Check signed host status.\n')
+              pushes=[]
+              if operation=='publish' and any(v[0]=='publish' for v in decisions.values()):
+                  key = tmp/'admin-key'
+                  key.write_text(os.environ['ADMIN_SIGNING_KEY'].rstrip('\r\n')+'\n',encoding='ascii')
+                  key.chmod(0o600)
+                  askpass = tmp/'askpass'
+                  askpass.write_text('#!/bin/sh\nprintf "%s\\n" "$ADMIN_SIGNING_PASSPHRASE"\n',encoding='ascii')
+                  askpass.chmod(0o700)
+                  sign_env = {'PATH':'/usr/bin:/bin','HOME':str(tmp),'SSH_ASKPASS':str(askpass),'SSH_ASKPASS_REQUIRE':'force','DISPLAY':':0','ADMIN_SIGNING_PASSPHRASE':os.environ.get('ADMIN_SIGNING_PASSPHRASE','')}
+                  for host,(decision,update_name,_) in decisions.items():
+                      if decision!='publish':
+                          continue
+                      expected=p['targets'][host]
+                      archive=archives[host]
+                      claim=canonical(dict(version=1,repository_id=REPO_ID,host=host,sequence=expected['sequence'],previous=expected['previous'],bundle_sha256=expected['bundle'],archive_sha256=digest(archive),issued_at=now,expires_at=now+86400))
+                      signed=subprocess.run(['ssh-keygen','-Y','sign','-f',str(key),'-n',UPDATE_NAMESPACE,'-'],input=claim,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=sign_env,timeout=30)
+                      need(signed.returncode==0 and verify_sig(tmp,claim,signed.stdout,ADMIN_PUBLIC,UPDATE_NAMESPACE),'Admin signing failed or wrong signing key')
+                      entries=[]
+                      for name,data in sorted({'manifest.json':claim,'manifest.sig':signed.stdout,'bundle.zip':archive}.items()):
+                          sha=git('hash-object','-w','--stdin',data=data).decode().strip()
+                          entries.append(f'100644 blob {sha}\t{name}\0'.encode('ascii'))
+                      tr=git('mktree','-z',data=b''.join(entries)).decode().strip()
+                      target=git('commit-tree',tr,'-p',tip(update_name),'-m','ME V9 infrastructure follow-up '+str(expected['sequence'])).decode().strip()
+                      pushes.append((update_name,target))
+              if pushes:
+                  verify_current_main()
+                  fetch()
+                  need(all(tip(n)==before for n,before in observed_tips.items()),'Host metadata changed; retry review')
+                  git('push','--atomic','origin',*[sha+':refs/heads/'+name for name,sha in pushes])
+                  fetch()
+                  need(all(tip(name)==sha for name,sha in pushes),'Publication readback mismatch')
+              print('PASS review only' if operation=='preview' else 'PASS publication or existing exact request; host acceptance separate')
+          PY
