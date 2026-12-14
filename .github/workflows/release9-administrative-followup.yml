@@ -561,19 +561,20 @@ jobs:
               v=json.loads(raw)
               need(len(raw)<=4096 and raw==canonical(v) and set(v)=={'version','host','lane','action','sequence','previous','operation','plan','revision','tree','known_good','checkpoint'}
                    and type(v['version']) is int and v['version']==1 and v['host']==host
-                   and v['lane']=='host-components' and v['action'] in ('retry','reconcile')
+                   and (v['lane']=='host-components' and v['action'] in ('retry','reconcile') or host=='mecfs-recherche01' and v['lane']=='ap2' and v['action']=='reconcile')
                    and type(v['sequence']) is int and v['sequence']==target['sequence']
                    and v['previous']==target['previous'] and v['known_good'] is None
                    and all(hexdigest(v[k]) and set(v[k])!={'0'} for k in ('operation','plan','checkpoint'))
                    and oid(v['revision']) and oid(v['tree'])
-                   and RECOVERY not in before and HOST_COMPONENT in before
-                   and before[HOST_COMPONENT]==after.get(HOST_COMPONENT)
-                   and v['operation']==v['plan']==digest(before[HOST_COMPONENT]),
+                   and RECOVERY not in before and v['operation']==v['plan'],
                    'Recovery does not bind original host plan')
-              prior=json.loads(before[HOST_COMPONENT])
-              need(prior['host']==host and prior['sequence']==v['sequence']-1
-                   and prior['source_revision']==v['revision'] and prior['source_tree']==v['tree'],
-                   'Recovery original source differs')
+              if v['lane']=='host-components':
+                  need(HOST_COMPONENT in before and before[HOST_COMPONENT]==after.get(HOST_COMPONENT)
+                       and v['plan']==digest(before[HOST_COMPONENT]),'Recovery does not bind original host plan')
+                  prior=json.loads(before[HOST_COMPONENT])
+                  need(prior['host']==host and prior['sequence']==v['sequence']-1
+                       and prior['source_revision']==v['revision'] and prior['source_tree']==v['tree'],
+                       'Recovery original source differs')
               need(all(before.get(n)==after.get(n) for n in set(before)|set(after) if n not in (RECOVERY,REGISTRY)),
                    'Recovery cannot change other slot content')
               return v
@@ -628,10 +629,12 @@ jobs:
                    'Missing fresh signed host status')
               tx=v.get('transaction')
               native=v.get('native')
+              ap2=recovery_intent is not None and recovery_intent.get('lane')=='ap2' and host=='mecfs-recherche01'
               need((v.get('cycle') in ('idle','already-applied','applied','registry-reconciled','recovery-done') or recovery_intent is not None)
                    and (tx is None or tx.get('phase') in ('done','cancelled'))
-                   and isinstance(native,dict) and native.get('ready') is True
-                   and oid(native.get('revision')) and 'action_required' not in v,
+                   and (ap2 or isinstance(native,dict) and native.get('ready') is True
+                        and oid(native.get('revision')))
+                   and (ap2 or 'action_required' not in v),
                    'Host transaction or native service requires recovery')
               if prior_files is not None:
                   plan = prior_files.get(COMPONENT if host=='mecfs-recherche01' else 'infrastructure/protected-maintenance.md')
@@ -642,10 +645,13 @@ jobs:
                       need(old_host is None or v.get('host_component')=={'plan':digest(old_host),'phase':'done'},
                            'Prior host component effect has not completed')
                   else:
+                      if ap2:
+                          need(old_host is None or v.get('host_component')=={'plan':digest(old_host),'phase':'done'},
+                               'AP2 recovery cannot overlap unfinished host effect')
                       o=v.get('recovery_candidate',{})
                       need(o.get('operation')==recovery_intent['operation'] and o.get('revision')==recovery_intent['revision']
                            and o.get('tree')==recovery_intent['tree'] and o.get('checkpoint')==recovery_intent['checkpoint']
-                           and (o.get('phase') in ('partial','installed') or o.get('phase')=='no-effect' and recovery_intent['action']=='retry'),
+                           and (o.get('phase') in ('partial','installed') or not ap2 and o.get('phase')=='no-effect' and recovery_intent['action']=='retry'),
                            'Recovery observation changed or effect unknown')
                   if RECOVERY in prior_files:
                       previous=json.loads(prior_files[RECOVERY])
@@ -776,6 +782,10 @@ jobs:
                       next_recovery=reviewed[host].get(RECOVERY)
                       intent=checked_recovery(next_recovery,before,reviewed[host],host,expected) if next_recovery is not None else None
                       stable_status(status['status.json'],host=host,selection=selected,now=now,prior_files=before,recovery_intent=intent)
+                      if intent is not None and intent['lane']=='ap2':
+                          historical=commit(intent['revision'])
+                          need(historical.get('sha')==intent['revision'] and historical.get('tree',{}).get('sha')==intent['tree'],
+                               'AP2 recovery historical source differs')
                   if expected is not None:
                       changes=validate_followup(before,reviewed[host],host=host,target=expected,source_entries=source_entries,host_sources=host_sources.get(host))
                       need(bool(changes),'No actual follow-up changes')
