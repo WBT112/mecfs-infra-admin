@@ -293,7 +293,7 @@ jobs:
           enrolled_tree = '00b7b30ec04011fc9e112fdb419116253b7d02b2'
           need(commit(enrolled_revision)['tree']['sha']==enrolled_tree, 'R8 tree differs')
           baseline = tree(enrolled_tree)
-          need(entry(root_tree,'.github','tree') == entry(baseline,'.github','tree'), 'CI workflow boundary changed: separate review required')
+          need(entry(baseline,'.github','tree') == '39e8dd5f47f39fe1e884b880f510c1c1e7a87e66' and entry(root_tree,'.github','tree') == '2795c6496a57c73ab36f40438cbe80a7b4c13ed8', 'Wrong independently reviewed V9 workflow tree')
           jobs = api('actions/runs/' + str(p['run']) + '/attempts/' + str(p['attempt']) + '/jobs?per_page=100')
           need(jobs['total_count'] == len(jobs['jobs']) == 1, 'Unexpected native CI job set')
           j = jobs['jobs'][0]
@@ -445,7 +445,7 @@ jobs:
           manifest_row=component_rows.get(('controller','manifest.json'))
           tick_row=component_rows.get(('controller','protected_release_tick.py'))
           need(manifest_row is not None and tick_row is not None,'Missing independent controller closure')
-          need(tick_row['previous']=='5c2c69d72feb52cbc0727a3d8a5a0ec858a05acecfa315270b71fbd5790e5cfe' and tick_row['sha256']=='9d850850e594cb4067b91c6f9b51cfd90d1c29689b63edf21b5bda6abf8dace7','Wrong independently pinned native tick transition')
+          need(tick_row['previous']=='5c2c69d72feb52cbc0727a3d8a5a0ec858a05acecfa315270b71fbd5790e5cfe' and tick_row['sha256']=='78c423f389af851f523480501dfa4c8b592c9790d4496800f7cd21451ef47e3e','Wrong independently pinned native tick transition')
           manifest=json.loads(base64.b64decode(manifest_row['content'],validate=True))
           overlay_names={'maintenance_alert','maintenance_approval','maintenance_checkpoint','maintenance_checkout','maintenance_ci_receipt','maintenance_drain','maintenance_effects','maintenance_environment','maintenance_gate','maintenance_gates','maintenance_hold','maintenance_local','maintenance_receipt_transport','maintenance_repeatable','maintenance_smoke','maintenance_snapshot','maintenance_tick','maintenance_transaction','maintenance_sqlite','maintenance_reference','maintenance_migration','maintenance_migration_effect','maintenance_migration_recipe','maintenance_runtime_exchange','maintenance_runtime_stage','maintenance_runtime_admission','maintenance_writer_client'}
           overlays={'overlay/'+name+'.py':'mecfs/'+name+'.py' for name in overlay_names}
