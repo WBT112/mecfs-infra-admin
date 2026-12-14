@@ -298,7 +298,8 @@ jobs:
           COMPONENT = 'infrastructure/component-release.md'
           REGISTRY = 'infrastructure/registry-enrollment.md'
           HOST_COMPONENT = 'infrastructure/host-component-release.md'
-          GENERATED = {COMPONENT, REGISTRY, HOST_COMPONENT, 'infrastructure/protected-maintenance.md',
+          RECOVERY = 'infrastructure/admin-recovery.md'
+          GENERATED = {COMPONENT, REGISTRY, HOST_COMPONENT, RECOVERY, 'infrastructure/protected-maintenance.md',
                        'infrastructure/issuer-enrollment.md', 'infrastructure/issuer-compatible.md',
                        'infrastructure/dev-relay-enrollment.md'}
           STATUS_BRANCHES = {'mcfeuer-wsl':'mecfs-infra-status-ci',
@@ -556,6 +557,27 @@ jobs:
                    and all('handler/'+n.split('/',1)[1] in seen for n in seen if n.startswith('service/')),
                    'Missing reviewed host source or observable effect')
 
+          def checked_recovery(raw, before, after, host, target):
+              v=json.loads(raw)
+              need(len(raw)<=4096 and raw==canonical(v) and set(v)=={'version','host','lane','action','sequence','previous','operation','plan','revision','tree','known_good','checkpoint'}
+                   and type(v['version']) is int and v['version']==1 and v['host']==host
+                   and v['lane']=='host-components' and v['action'] in ('retry','reconcile')
+                   and type(v['sequence']) is int and v['sequence']==target['sequence']
+                   and v['previous']==target['previous'] and v['known_good'] is None
+                   and all(hexdigest(v[k]) and set(v[k])!={'0'} for k in ('operation','plan','checkpoint'))
+                   and oid(v['revision']) and oid(v['tree'])
+                   and RECOVERY not in before and HOST_COMPONENT in before
+                   and before[HOST_COMPONENT]==after.get(HOST_COMPONENT)
+                   and v['operation']==v['plan']==digest(before[HOST_COMPONENT]),
+                   'Recovery does not bind original host plan')
+              prior=json.loads(before[HOST_COMPONENT])
+              need(prior['host']==host and prior['sequence']==v['sequence']-1
+                   and prior['source_revision']==v['revision'] and prior['source_tree']==v['tree'],
+                   'Recovery original source differs')
+              need(all(before.get(n)==after.get(n) for n in set(before)|set(after) if n not in (RECOVERY,REGISTRY)),
+                   'Recovery cannot change other slot content')
+              return v
+
           def validate_followup(before, after, *, host, target, source_entries, host_sources=None):
               relay='infrastructure/dev-relay-enrollment.md'
               retired_relay=host=='mecfs-recherche01' and relay in before and relay not in after
@@ -563,7 +585,7 @@ jobs:
                   record=json.loads(before[relay])
                   need(COMPONENT in before and record.get('plan')==digest(before[COMPONENT]),
                        'Relay retirement lacks exact completed predecessor plan')
-              for name in GENERATED-{COMPONENT,REGISTRY,HOST_COMPONENT}:
+              for name in GENERATED-{COMPONENT,REGISTRY,HOST_COMPONENT,RECOVERY}:
                   if retired_relay and name==relay:
                       continue
                   need(before.get(name)==after.get(name),'Migration record changed')
@@ -571,7 +593,10 @@ jobs:
               need(before.get(COMPONENT)==after.get(COMPONENT) or 'infrastructure/dev-relay-enrollment.md' not in after,
                    'Changed component plan requires completed relay retirement')
               checked_component(after.get(COMPONENT),host,target,historical=before.get(COMPONENT)==after.get(COMPONENT))
-              if HOST_COMPONENT in after:
+              if RECOVERY in after:
+                  checked_recovery(after[RECOVERY],before,after,host,target)
+                  need(host_sources is None,'Recovery cannot change component payload sources')
+              elif HOST_COMPONENT in after:
                   need(before.get(HOST_COMPONENT)!=after[HOST_COMPONENT] and isinstance(host_sources,dict),
                        'Host component plan must bind fresh generation and source map')
                   checked_host_component(after[HOST_COMPONENT],host,target,source_entries,host_sources)
@@ -582,7 +607,7 @@ jobs:
                   if before.get(name)==after.get(name):
                       continue
                   changes.append(name)
-                  if name in {COMPONENT,REGISTRY,HOST_COMPONENT} or (retired_relay and name==relay):
+                  if name in {COMPONENT,REGISTRY,HOST_COMPONENT,RECOVERY} or (retired_relay and name==relay):
                       continue
                   need(name.startswith('infrastructure/') and name not in GENERATED,
                        'Frozen/native member changed; separate transition required')
@@ -595,7 +620,7 @@ jobs:
                            'Changed member does not match verified Main')
               return changes
 
-          def stable_status(raw, *, host, selection, now, prior_files=None):
+          def stable_status(raw, *, host, selection, now, prior_files=None, recovery_intent=None):
               v=json.loads(raw)
               need(raw==canonical(v) and type(v.get('version')) is int and v['version']==1 and v.get('host')==host
                    and v.get('selection')==selection and pos(v.get('observed_window'))
@@ -603,7 +628,7 @@ jobs:
                    'Missing fresh signed host status')
               tx=v.get('transaction')
               native=v.get('native')
-              need(v.get('cycle') in ('idle','already-applied','applied','registry-reconciled')
+              need((v.get('cycle') in ('idle','already-applied','applied','registry-reconciled','recovery-done') or recovery_intent is not None)
                    and (tx is None or tx.get('phase') in ('done','cancelled'))
                    and isinstance(native,dict) and native.get('ready') is True
                    and oid(native.get('revision')) and 'action_required' not in v,
@@ -613,8 +638,23 @@ jobs:
                   need(plan is None or tx=={'plan':digest(plan),'phase':'done'},
                        'Prior selected plan has not completed')
                   old_host=prior_files.get(HOST_COMPONENT)
-                  need(old_host is None or v.get('host_component')=={'plan':digest(old_host),'phase':'done'},
-                       'Prior host component effect has not completed')
+                  if recovery_intent is None:
+                      need(old_host is None or v.get('host_component')=={'plan':digest(old_host),'phase':'done'},
+                           'Prior host component effect has not completed')
+                  else:
+                      o=v.get('recovery_candidate',{})
+                      need(o.get('operation')==recovery_intent['operation'] and o.get('revision')==recovery_intent['revision']
+                           and o.get('tree')==recovery_intent['tree'] and o.get('checkpoint')==recovery_intent['checkpoint']
+                           and (o.get('phase') in ('partial','installed') or o.get('phase')=='no-effect' and recovery_intent['action']=='retry'),
+                           'Recovery observation changed or effect unknown')
+                  if RECOVERY in prior_files:
+                      previous=json.loads(prior_files[RECOVERY])
+                      observed=v.get('recovery',{})
+                      need(observed.get('request')==digest(prior_files[RECOVERY]) and observed.get('state')=='done'
+                           and observed.get('sequence')==selection['sequence'] and observed.get('operation')==previous['plan']
+                           and observed.get('phase')=='done' and observed.get('host')==host
+                           and observed.get('lane')==previous['lane'] and observed.get('action')==previous['action'],
+                           'Prior recovery is not observed complete')
               return v
 
           def review_changes(after, changes):
@@ -638,7 +678,7 @@ jobs:
               reviewed[host]=archive_members(archive,target['bundle'])
               checked_component(reviewed[host].get(COMPONENT),host,target,historical=True)
               archives[host]=archive
-              if HOST_COMPONENT in reviewed[host]:
+              if HOST_COMPONENT in reviewed[host] and RECOVERY not in reviewed[host]:
                   source_raw=blob(entry(proposal_entries,'operator/host-component-sources-'+host+'.json','blob'))
                   mapping=json.loads(source_raw)
                   need(isinstance(mapping,dict) and canonical(mapping)==source_raw,'Noncanonical host source mapping')
@@ -733,7 +773,9 @@ jobs:
                   if decision=='publish':
                       status=read_tree(STATUS_BRANCHES[host],('status.json','status.sig'))
                       need(verify_sig(tmp,status['status.json'],status['status.sig'],public,'mecfs-infra-host-status-v1'),'Host status signature refused')
-                      stable_status(status['status.json'],host=host,selection=selected,now=now,prior_files=before)
+                      next_recovery=reviewed[host].get(RECOVERY)
+                      intent=checked_recovery(next_recovery,before,reviewed[host],host,expected) if next_recovery is not None else None
+                      stable_status(status['status.json'],host=host,selection=selected,now=now,prior_files=before,recovery_intent=intent)
                   if expected is not None:
                       changes=validate_followup(before,reviewed[host],host=host,target=expected,source_entries=source_entries,host_sources=host_sources.get(host))
                       need(bool(changes),'No actual follow-up changes')
@@ -745,6 +787,11 @@ jobs:
               # Repeated selected targets compare equal to their own archive.
               # The proposal still binds the paired target identities.
               policy_changed=paired_enrollment(previous_files,proposed_files,p['targets'],source_entries,predecessor_selections)
+              recovery_hosts=[h for h in p['targets'] if RECOVERY in proposed_files[h]]
+              if recovery_hosts:
+                  need(len(recovery_hosts)==1 and not policy_changed,'Recovery must be isolated')
+                  for h in set(p['targets'])-set(recovery_hosts):
+                      need(all(previous_files[h].get(n)==proposed_files[h].get(n) for n in set(previous_files[h])|set(proposed_files[h]) if n!=REGISTRY and not (n in (HOST_COMPONENT,RECOVERY) and n not in proposed_files[h])),'Recovery pair contains other effects')
               ci=enrolled_policy(previous_files['mcfeuer-wsl'],'mcfeuer-wsl')
               vm=enrolled_policy(previous_files['mecfs-recherche01'],'mecfs-recherche01')
               need(ci['guards_sha256']==vm['guards_sha256'] and ci['policy_sha256']==vm['policy_sha256'],
