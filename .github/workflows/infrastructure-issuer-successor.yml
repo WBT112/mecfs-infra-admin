@@ -1,0 +1,111 @@
+name: Compatible issuer successors
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: infrastructure-admin-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.actor_id == '98946003')
+    environment: administrative-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Publish one independently reviewed compatible issuer successor
+        shell: bash
+        env:
+          TOOL_REVISION: ${{ vars.V9_OPERATOR_REVISION }}
+          REVIEWERS: ${{ vars.V9_ISSUER_REVIEWERS }}
+          RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
+          ADMIN_SIGNING_KEY: ${{ secrets.ADMIN_SIGNING_KEY }}
+          ADMIN_SIGNING_PASSPHRASE: ${{ secrets.ADMIN_SIGNING_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, tempfile
+          from pathlib import Path
+
+          def need(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          # These are signer-owned settings, not proposal-controlled inputs.
+          cfg = json.loads(os.environ["RELEASE_CONFIG"])
+          pin = os.environ["TOOL_REVISION"]
+          reviewers = os.environ["REVIEWERS"].split(",")
+          src, meta = cfg["source_repository"], cfg["metadata_repository"]
+          need(re.fullmatch(r"[a-f0-9]{40}", pin) is not None, "Missing independently reviewed operator revision")
+          need(1 <= len(reviewers) <= 8 and all(re.fullmatch(r"[1-9][0-9]{0,15}", r) for r in reviewers), "Missing independent reviewer identities")
+          need(cfg["source_repository_id"] == 1483307280, "Wrong source repository")
+          need(all(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in (src, meta)), "Invalid repository configuration")
+
+          with tempfile.TemporaryDirectory(prefix="issuer-successor-") as directory:
+              root = Path(directory)
+              # No Git process needs both repository credentials or the admin key.
+              common = {"PATH": "/usr/bin:/bin", "HOME": str(root), "LC_ALL": "C.UTF-8",
+                        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                        "GIT_TERMINAL_PROMPT": "0", "PYTHONNOUSERSITE": "1"}
+              def git(repo, *args, token=None):
+                  env = dict(common)
+                  if token:
+                      env[token] = os.environ[token]
+                  return subprocess.check_output(
+                      ["/usr/bin/git", "--no-replace-objects", "-C", str(repo), *args],
+                      env=env, stderr=subprocess.DEVNULL, timeout=120,
+                  )
+              def checkout_dir(name, remote, token):
+                  path = root / name
+                  path.mkdir()
+                  ask = root / (name + "-askpass")
+                  ask.write_text('#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" x-access-token;; *) printf "%s\\n" "$' + token + '";; esac\n')
+                  ask.chmod(0o700)
+                  git(path, "init", "-q")
+                  git(path, "remote", "add", "origin", "https://github.com/" + remote + ".git")
+                  git(path, "config", "core.askPass", str(ask))
+                  git(path, "config", "credential.helper", "")
+                  git(path, "config", "user.name", "Independent release controller")
+                  git(path, "config", "user.email", "release-controller@users.noreply.github.com")
+                  return path
+
+              tools = checkout_dir("tools", src, "SOURCE_READ_TOKEN")
+              git(tools, "fetch", "--no-tags", "--no-recurse-submodules", "origin", pin, token="SOURCE_READ_TOKEN")
+              need(git(tools, "rev-parse", "FETCH_HEAD").decode().strip() == pin, "Operator revision differs")
+              git(tools, "checkout", "--detach", pin)
+              metadata = checkout_dir("metadata", meta, "METADATA_WRITE_TOKEN")
+              # Only the independently reviewed immutable tool checkout is executed.
+              # Candidate merge objects are fetched without checkout by its CLI.
+              admin_allowed = root / "admin.allowed"
+              host_allowed = root / "host.allowed"
+              for path, principal, public in (
+                  (admin_allowed, "mecfs-infra-admin-update", cfg["admin_public"]),
+                  (host_allowed, "mecfs-infra-result-mcfeuer-wsl", cfg["hosts"]["mcfeuer-wsl"][1]),
+              ):
+                  need(isinstance(public, str) and re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]+)?", public), "Wrong public key")
+                  path.write_text(principal + " " + public + "\n")
+                  path.chmod(0o600)
+              key = root / "admin-key"
+              key.write_text(os.environ["ADMIN_SIGNING_KEY"].rstrip("\r\n") + "\n")
+              key.chmod(0o600)
+              ask = root / "sign-askpass"
+              ask.write_text('#!/bin/sh\nprintf "%s\\n" "$ADMIN_SIGNING_PASSPHRASE"\n')
+              ask.chmod(0o700)
+              env = common | {
+                  "SOURCE_READ_TOKEN": os.environ["SOURCE_READ_TOKEN"],
+                  "METADATA_WRITE_TOKEN": os.environ["METADATA_WRITE_TOKEN"],
+                  "ADMIN_SIGNING_PASSPHRASE": os.environ.get("ADMIN_SIGNING_PASSPHRASE", ""),
+                  "SSH_ASKPASS": str(ask), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0",
+              }
+              subprocess.run(
+                  ["/usr/bin/python3", "-m", "infrastructure.operator_build", "publish-next-issuer-successor",
+                   "--repo", str(tools), "--metadata-repo", str(metadata),
+                   "--admin-allowed", str(admin_allowed), "--host-allowed", str(host_allowed),
+                   "--admin-key", str(key),
+                   *[arg for reviewer in reviewers for arg in ("--reviewer-id", reviewer)]],
+                  cwd=tools, env=env, check=True, timeout=420,
+              )
+          PY
