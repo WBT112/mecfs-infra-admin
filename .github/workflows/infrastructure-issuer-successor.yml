@@ -9,16 +9,16 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.actor_id == '98946003')
+    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && vars.V9_AUTO_COMPATIBLE == 'true' && (github.event_name == 'schedule' || github.actor_id == '98946003')
     environment: administrative-release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Publish one independently reviewed compatible issuer successor
+      - name: Publish one delegated compatible issuer successor
         shell: bash
         env:
           TOOL_REVISION: ${{ vars.V9_OPERATOR_REVISION }}
-          REVIEWERS: ${{ vars.V9_ISSUER_REVIEWERS }}
+          AUTO_COMPATIBLE: ${{ vars.V9_AUTO_COMPATIBLE }}
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
@@ -37,10 +37,9 @@ jobs:
           # These are signer-owned settings, not proposal-controlled inputs.
           cfg = json.loads(os.environ["RELEASE_CONFIG"])
           pin = os.environ["TOOL_REVISION"]
-          reviewers = os.environ["REVIEWERS"].split(",")
+          need(os.environ.get("AUTO_COMPATIBLE") == "true", "Compatible delegation not authorized")
           src, meta = cfg["source_repository"], cfg["metadata_repository"]
           need(re.fullmatch(r"[a-f0-9]{40}", pin) is not None, "Missing independently reviewed operator revision")
-          need(1 <= len(reviewers) <= 8 and all(re.fullmatch(r"[1-9][0-9]{0,15}", r) for r in reviewers), "Missing independent reviewer identities")
           need(cfg["source_repository_id"] == 1483307280, "Wrong source repository")
           need(all(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in (src, meta)), "Invalid repository configuration")
 
@@ -105,7 +104,7 @@ jobs:
                    "--repo", str(tools), "--metadata-repo", str(metadata),
                    "--admin-allowed", str(admin_allowed), "--host-allowed", str(host_allowed),
                    "--admin-key", str(key),
-                   *[arg for reviewer in reviewers for arg in ("--reviewer-id", reviewer)]],
+                   "--authorize-compatible"],
                   cwd=tools, env=env, check=True, timeout=420,
               )
           PY
