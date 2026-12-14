@@ -467,18 +467,18 @@ jobs:
           def checked_host_component(raw, host, target, source_entries, mapping):
               # The proposal commit binds this reserved V2 manifest and its
               # exact source mapping. No candidate code executes in the signer.
-              need(0<len(raw)<=1_900_000,'Invalid host component manifest size')
+              need(0<len(raw)<=2_000_000,'Invalid host component manifest size')
               v=json.loads(raw)
               need(raw==canonical(v) and set(v)=={'version','host','source_revision','source_tree','previous_slot','sequence','targets'}
                    and type(v['version']) is int and v['version']==2 and v['host']==host
                    and v['source_revision']==p['revision'] and v['source_tree']==p['tree']
                    and v['previous_slot']==target['previous'] and v['sequence']==target['sequence']
-                   and isinstance(v['targets'],list) and 1<=len(v['targets'])<=48,
+                   and isinstance(v['targets'],list) and bool(v['targets']),
                    'Wrong host component plan identity')
               seen=set()
               sources=set()
               effects=False
-              total=0
+              managed=set()
               for row in v['targets']:
                   need(isinstance(row,dict) and set(row)=={'kind','name','operation','previous','previous_mode','sha256','content','owner','group','mode','effect','resources'},
                        'Wrong host component fields')
@@ -500,22 +500,24 @@ jobs:
                   seen.add(identity)
                   effects=effects or row['effect']!='none'
                   content=base64.b64decode(row['content'],validate=True)
-                  total+=len(content)
-                  need(0<len(content)<=256_000 and total<=1_400_000 and digest(content)==row['sha256']
+                  need(bool(content) and digest(content)==row['sha256']
                        and base64.b64encode(content).decode('ascii')==row['content'],
                        'Wrong host component bytes')
                   if kind=='service':
                       r=row['resources']
                       need(isinstance(r,dict) and set(r)=={'memory_mb','cpu_percent'}
-                           and type(r['memory_mb']) is int and 32<=r['memory_mb']<=32768
-                           and type(r['cpu_percent']) is int and 1<=r['cpu_percent']<=400,
+                           and type(r['memory_mb']) is int and r['memory_mb']>0
+                           and type(r['cpu_percent']) is int and r['cpu_percent']>0,
                            'Invalid fixed service resources')
                       expected=('[Unit]\nDescription=ME signed component '+name+'\n[Service]\nType=simple\nDynamicUser=yes\n'
                                 'NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nCapabilityBoundingSet=\n'
                                 +'MemoryMax='+str(r['memory_mb'])+'M\nCPUQuota='+str(r['cpu_percent'])+'%\n'
                                 +'ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/mecfs-infra-components/'+name+'.py\n'
                                 'Restart=on-failure\n[Install]\nWantedBy=multi-user.target\n').encode('ascii')
-                      need(content==expected,'Service is not fixed unprivileged template')
+                      managed_unit=expected.replace(b'ExecStart=/usr/bin/python3 ',('ExecStart=/var/lib/mecfs-host-components/'+name+'/current/bin/python ').encode('ascii'),1)
+                      need(content in (expected,managed_unit),'Service is not fixed unprivileged template')
+                      if content==managed_unit:
+                          managed.add(name)
                   else:
                       need(row['resources'] is None and identity in mapping,'Missing reviewed host source')
                       source=mapping[identity]
@@ -530,6 +532,26 @@ jobs:
                           data=json.loads(content)
                           need(content==canonical(data) and isinstance(data,dict) and data.get('version')==1 and data.get('id')==name,
                                'Invalid host component data')
+                          if kind=='runtime':
+                              need(set(data)=={'version','id','python','packages'} and type(data['version']) is int
+                                   and isinstance(data['python'],str) and re.fullmatch(r'3\.[0-9]+\.[0-9]+',data['python'])
+                                   and isinstance(data['packages'],list),'Invalid managed Python lock')
+                              names=set()
+                              for pkg in data['packages']:
+                                  need(isinstance(pkg,dict) and set(pkg)=={'name','version','sha256'}
+                                       and isinstance(pkg['name'],str) and re.fullmatch(r'[a-z][a-z0-9_.-]{0,95}',pkg['name'])
+                                       and isinstance(pkg['version'],str) and re.fullmatch(r'[0-9][A-Za-z0-9.+_-]{0,79}',pkg['version'])
+                                       and hexdigest(pkg['sha256']),'Invalid wheel package hash lock')
+                                  normalized=pkg['name'].replace('_','-').replace('.','-')
+                                  need(normalized not in names,'Duplicate wheel package')
+                                  names.add(normalized)
+                          else:
+                              need(set(data)=={'version','id','settings'} and type(data['version']) is int
+                                   and isinstance(data['settings'],dict)
+                                   and all(re.fullmatch(r'[a-z][a-z0-9_.-]{0,95}',k) and type(x) in (str,bool,int)
+                                           and (not isinstance(x,str) or len(x)<=256) for k,x in data['settings'].items()),
+                                   'Invalid component profile')
+              need(all('runtime/'+name in seen for name in managed),'Managed service requires signed runtime lock')
               need(effects and sources==set(mapping)
                    and all('handler/'+n.split('/',1)[1] in seen for n in seen if n.startswith('service/')),
                    'Missing reviewed host source or observable effect')
