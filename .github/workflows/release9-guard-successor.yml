@@ -1,15 +1,15 @@
 name: V9 protected guard successor
-run-name: V9 guard ${{ inputs.operation }} PR ${{ inputs.pr }} ${{ inputs.merge }}
+run-name: V9 guard ${{ inputs.operation }} PR ${{ inputs.pr || vars.V9_PROTECTED_PR }} ${{ inputs.merge || vars.V9_PROTECTED_MERGE }}
 on:
   workflow_dispatch:
     inputs:
       pr:
-        description: Protected guard PR number
-        required: true
-        type: number
+        description: Protected guard PR (blank uses V9_PROTECTED_PR)
+        required: false
+        type: string
       merge:
-        description: Exact reviewed merge SHA
-        required: true
+        description: Exact reviewed merge SHA (blank uses V9_PROTECTED_MERGE)
+        required: false
         type: string
       operation:
         description: Preview or authorize this exact protected merge
@@ -34,8 +34,8 @@ jobs:
         shell: bash
         env:
           TOOL_REVISION: ${{ vars.V9_OPERATOR_REVISION }}
-          PR: ${{ inputs.pr }}
-          MERGE: ${{ inputs.merge }}
+          PR: ${{ inputs.pr || vars.V9_PROTECTED_PR }}
+          MERGE: ${{ inputs.merge || vars.V9_PROTECTED_MERGE }}
           OPERATION: ${{ inputs.operation }}
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
@@ -126,14 +126,29 @@ jobs:
                   "ADMIN_SIGNING_PASSPHRASE": os.environ.get("ADMIN_SIGNING_PASSPHRASE", ""),
                   "SSH_ASKPASS": str(ask), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0",
               }
-              result = subprocess.run(
-                  ["/usr/bin/python3", "-m", "infrastructure.guard_successor",
-                   "--repo", str(tools), "--metadata-repo", str(metadata),
-                   "--admin-allowed", str(admin_allowed), "--allowed-ci", str(host_allowed),
-                   "--allowed-vm", str(vm_allowed), "--pr", pr, "--expected-merge", merge,
-                   *sign_args],
-                  cwd=tools, env=env, check=True, timeout=600, capture_output=True, text=True,
-              )
+              try:
+                  result = subprocess.run(
+                      ["/usr/bin/python3", "-m", "infrastructure.guard_successor",
+                       "--repo", str(tools), "--metadata-repo", str(metadata),
+                       "--admin-allowed", str(admin_allowed), "--allowed-ci", str(host_allowed),
+                       "--allowed-vm", str(vm_allowed), "--pr", pr, "--expected-merge", merge,
+                       *sign_args],
+                      cwd=tools, env=env, check=False, timeout=600, capture_output=True, text=True,
+                  )
+              except subprocess.TimeoutExpired:
+                  code = "publication-outcome-unknown" if operation == "publish" else "subprocess-timeout"
+                  raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
+              if result.returncode:
+                  codes = {"observation-window-changed", "subprocess-timeout", "subprocess-failed",
+                           "transport-or-local-io", "publication-outcome-unknown", "reviewed-identity-changed",
+                           "missing-host-observation", "host-not-quiescent", "signature-refused",
+                           "predecessor-mismatch", "ci-or-queue-refused", "guard-contract-refused",
+                           "unexpected-local-error"}
+                  matches = re.findall(r"^ME-SIGNER-FAILURE: ([a-z-]+)$", result.stderr, re.MULTILINE)
+                  code = matches[0] if len(matches) == 1 and matches[0] in codes else "unclassified-child-failure"
+                  if operation == "publish" and code in {"subprocess-timeout", "unclassified-child-failure"}:
+                      code = "publication-outcome-unknown"
+                  raise SystemExit(f"Signer {operation} failed: {code}; exit={result.returncode}; PR={pr}; merge={merge}")
               value = json.loads(result.stdout)
               with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as f:
                   f.write("## Protected guard "+operation+"\n\n")
