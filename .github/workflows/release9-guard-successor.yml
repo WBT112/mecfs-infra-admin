@@ -1,15 +1,15 @@
 name: V9 protected guard successor
-run-name: V9 guard ${{ inputs.operation }} PR ${{ inputs.pr || vars.V9_PROTECTED_PR }} ${{ inputs.merge || vars.V9_PROTECTED_MERGE }}
+run-name: V9 guard ${{ inputs.operation }} PR ${{ inputs.pr }} ${{ inputs.merge }}
 on:
   workflow_dispatch:
     inputs:
       pr:
-        description: Protected guard PR (blank uses V9_PROTECTED_PR)
-        required: false
+        description: Protected guard PR
+        required: true
         type: string
       merge:
-        description: Exact reviewed merge SHA (blank uses V9_PROTECTED_MERGE)
-        required: false
+        description: Exact reviewed merge SHA
+        required: true
         type: string
       operation:
         description: Preview or authorize this exact protected merge
@@ -34,8 +34,8 @@ jobs:
         shell: bash
         env:
           TOOL_REVISION: ${{ vars.V9_OPERATOR_REVISION }}
-          PR: ${{ inputs.pr || vars.V9_PROTECTED_PR }}
-          MERGE: ${{ inputs.merge || vars.V9_PROTECTED_MERGE }}
+          PR: ${{ inputs.pr }}
+          MERGE: ${{ inputs.merge }}
           OPERATION: ${{ inputs.operation }}
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
@@ -138,6 +138,10 @@ jobs:
               except subprocess.TimeoutExpired:
                   code = "publication-outcome-unknown" if operation == "publish" else "subprocess-timeout"
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
+              # Print only reviewed numeric retry observations, not raw child stderr.
+              for line in result.stderr.splitlines():
+                  if re.fullmatch(r"ME-SIGNER-(?:RETRY: observation-window-changed attempt=[0-9]+ elapsed=[0-9]+s|OBSERVATION: attempt=[0-9]+ (?:host=unknown|host=(?:mcfeuer-wsl|mecfs-recherche01) window=[0-9]+ checked_at=[0-9]+))", line):
+                      print(line)
               if result.returncode:
                   codes = {"observation-window-changed", "subprocess-timeout", "subprocess-failed",
                            "transport-or-local-io", "publication-outcome-unknown", "reviewed-identity-changed",
