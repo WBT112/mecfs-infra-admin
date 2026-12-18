@@ -140,7 +140,7 @@ jobs:
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
               # Print only reviewed numeric retry observations, not raw child stderr.
               for line in result.stderr.splitlines():
-                  if re.fullmatch(r"ME-SIGNER-(?:RETRY: observation-window-changed attempt=[0-9]+ elapsed=[0-9]+s|OBSERVATION: attempt=[0-9]+ (?:host=unknown|host=(?:mcfeuer-wsl|mecfs-recherche01) window=[0-9]+ checked_at=[0-9]+))", line):
+                  if re.fullmatch(r"ME-SIGNER-(?:RETRY: (?:observation-window-changed|ci-readback-changed|candidate-ci-proof-unavailable|base-ci-proof-unavailable) attempt=[0-9]+ elapsed=[0-9]+s|OBSERVATION: attempt=[0-9]+ (?:host=unknown|host=(?:mcfeuer-wsl|mecfs-recherche01) window=[0-9]+ checked_at=[0-9]+))", line):
                       print(line)
               if result.returncode:
                   codes = {"observation-window-changed", "subprocess-timeout", "subprocess-failed",
