@@ -126,6 +126,19 @@ jobs:
                   "ADMIN_SIGNING_PASSPHRASE": os.environ.get("ADMIN_SIGNING_PASSPHRASE", ""),
                   "SSH_ASKPASS": str(ask), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0",
               }
+              def emit_child_diagnostics(stderr, *, partial=False):
+                  # TimeoutExpired.stderr may be bytes even with text=True.
+                  if isinstance(stderr, bytes):
+                      stderr = stderr.decode("ascii", errors="replace")
+                  if not isinstance(stderr, str):
+                      return
+                  if partial:
+                      # Do not interpret an interrupted final line as a complete marker.
+                      stderr = stderr[:stderr.rfind("\n") + 1]
+                  for line in stderr.splitlines():
+                      if re.fullmatch(r"ME-SIGNER-(?:RETRY: (?:observation-window-changed|ci-readback-changed|candidate-ci-proof-unavailable|base-ci-proof-unavailable) attempt=[0-9]+ elapsed=[0-9]+s|PHASE: (?:prepare|pre-sign-check|sign|pre-push-check|push|readback)|OBSERVATION: attempt=[0-9]+ (?:host=unknown|host=(?:mcfeuer-wsl|mecfs-recherche01) window=[0-9]+ checked_at=[0-9]+))", line):
+                          print(line)
+
               try:
                   result = subprocess.run(
                       ["/usr/bin/python3", "-m", "infrastructure.guard_successor",
@@ -135,13 +148,11 @@ jobs:
                        *sign_args],
                       cwd=tools, env=env, check=False, timeout=600, capture_output=True, text=True,
                   )
-              except subprocess.TimeoutExpired:
+              except subprocess.TimeoutExpired as exc:
+                  emit_child_diagnostics(exc.stderr, partial=True)
                   code = "publication-outcome-unknown" if operation == "publish" else "subprocess-timeout"
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
-              # Print only reviewed numeric retry observations, not raw child stderr.
-              for line in result.stderr.splitlines():
-                  if re.fullmatch(r"ME-SIGNER-(?:RETRY: (?:observation-window-changed|ci-readback-changed|candidate-ci-proof-unavailable|base-ci-proof-unavailable) attempt=[0-9]+ elapsed=[0-9]+s|PHASE: (?:prepare|pre-sign-check|sign|pre-push-check|push|readback)|OBSERVATION: attempt=[0-9]+ (?:host=unknown|host=(?:mcfeuer-wsl|mecfs-recherche01) window=[0-9]+ checked_at=[0-9]+))", line):
-                      print(line)
+              emit_child_diagnostics(result.stderr)
               if result.returncode:
                   codes = {"observation-window-changed", "subprocess-timeout", "subprocess-failed",
                            "transport-or-local-io", "publication-outcome-unknown", "reviewed-identity-changed",
