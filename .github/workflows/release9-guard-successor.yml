@@ -153,7 +153,29 @@ jobs:
                   if operation == "publish" and code in {"subprocess-timeout", "unclassified-child-failure"}:
                       code = "publication-outcome-unknown"
                   raise SystemExit(f"Signer {operation} failed: {code}; exit={result.returncode}; PR={pr}; merge={merge}")
-              value = json.loads(result.stdout)
+              # Expose only fixed, validated identities to API-readable job logs.
+              # Never print raw child stdout or let malformed post-publish output
+              # imply that a repeat publication is safe.
+              try:
+                  value = json.loads(result.stdout)
+                  targets = value["targets"]
+                  hosts = ("mcfeuer-wsl", "mecfs-recherche01")
+                  def digest64(v):
+                      return isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) is not None
+                  if not (
+                      type(value["pr"]) is int and value["pr"] == int(pr)
+                      and value["merge"] == merge
+                      and isinstance(targets, dict) and set(targets) == set(hosts)
+                      and all(digest64(v) for v in (value["old_guard"], value["new_guard"], *targets.values()))
+                  ):
+                      raise ValueError("Invalid result identities")
+              except (ValueError, KeyError, TypeError):
+                  code = "publication-outcome-unknown" if operation == "publish" else "invalid-preview-result"
+                  raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
+              report = dict(operation=operation, pr=int(pr), merge=merge, operator=pin,
+                            old_guard=value["old_guard"], new_guard=value["new_guard"],
+                            targets={host: targets[host] for host in hosts})
+              print("ME-SIGNER-RESULT: " + json.dumps(report, sort_keys=True, separators=(",", ":")), flush=True)
               with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as f:
                   f.write("## Protected guard "+operation+"\n\n")
                   f.write("Exact merge: `"+merge+"`\n\n")
